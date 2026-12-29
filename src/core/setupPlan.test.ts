@@ -20,6 +20,20 @@ const UUID = '123e4567-e89b-42d3-a456-426614174000';
 const EXTERNAL_ROOT = path.resolve('External');
 
 describe('external folder setup planning', () => {
+  it.each([inspection({ targetKind: 'missing' }), inspection(), inspection({ targetMarkerUuids: [UUID] })])(
+    'requires distinct unbound owner paths before setup or marker import for %j',
+    (target) => {
+      for (const note of ['Alpha.md', 'Alpha/Alpha.md']) {
+        const blocked = buildPlan(target, ['Alpha.md', 'Alpha/Alpha.md'], vaultScan(), note);
+        expect(blocked.action).toBe('block');
+        expect(blocked.errors.join(' ')).toContain('Alpha.md');
+        expect(blocked.errors.join(' ')).toContain('Alpha/Alpha.md');
+        expect(blocked.errors.join(' ')).toContain(target.targetPath);
+        expect(buildPlan(target, ['Alpha/Research.md'], vaultScan(), note).action).not.toBe('block');
+      }
+    }
+  );
+
   it('creates a missing target without whole-root evidence', () => {
     expect(buildPlan(inspection({ targetKind: 'missing' })).action).toBe('create-new');
   });

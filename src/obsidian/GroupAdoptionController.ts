@@ -13,11 +13,13 @@ import type { AdoptionInspectionPolicy } from '../core/adoptionPolicy.ts';
 import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type {
   AdoptionNoteChoice,
-  GroupAdoptionPlan
+  GroupAdoptionPlan,
+  NoteLayout
 } from '../core/groupAdoption.ts';
 import type { VerifiedBindingChange } from '../core/verifiedBindingChange.ts';
 import type { NoteResult } from '../storage/auditScan.ts';
 import type { GroupAdoptionJournal } from '../storage/groupAdoptionJournal.ts';
+import type { ExternalScanControl } from './ExternalScanCoordinator.ts';
 
 import { sameAdoptionScope } from '../core/adoptionPolicy.ts';
 import {
@@ -29,9 +31,11 @@ import { getExnfFrontmatterValue } from '../core/frontmatter.ts';
 import {
   buildAdoptionResumeSnapshot,
   buildGroupAdoptionPlan,
+  confirmedNoteLayout,
   matchingNotePath,
   noteMatchReason
 } from '../core/groupAdoption.ts';
+import { assertDistinctBindingPaths } from '../core/notePathConflict.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -59,15 +63,18 @@ import { buildJournalRootPath } from '../storage/journalPath.ts';
 import { assertNoPendingGroupAdoption } from '../storage/pendingReservations.ts';
 import { executeReconcilePlan } from '../storage/reconcileExecutor.ts';
 import { InflightPreviews } from '../ui/inflightPreviews.ts';
+import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
 import { GroupAdoptionModal } from './GroupAdoptionModal.ts';
+import { addNoteLayoutSelector } from './noteLayout.ts';
 
 export interface GroupAdoptionHost {
   assertNoPending?: (folder: string) => Promise<void>;
   changed: (folder: string, note: null | string) => void;
   completed?: (change: VerifiedBindingChange) => Promise<void> | void;
   mutate: (operation: () => Promise<void>) => Promise<void>;
+  scans?: ExternalScanCoordinator;
   sequence: () => number;
-  settings: () => { externalRootIgnorePatterns: string[]; externalRootPath: string; templateExcludePatterns?: string[] };
+  settings: () => { externalRootIgnorePatterns: string[]; externalRootPath: string; noteLayout?: NoteLayout; templateExcludePatterns?: string[] };
 }
 
 const FRONTMATTER_PATTERN = /^\uFEFF?---\r?\n(?<yaml>(?:[^\n]*\n)*?)---[ \t]*(?:\r?\n|$)/u;
@@ -93,9 +100,14 @@ export class GroupAdoptionController {
   private completion: undefined | VerifiedBindingChange;
   private readonly dialogs = new Set<Modal>();
   private disposed = false;
+  private localScans?: ExternalScanCoordinator;
   private readonly noteCache = new AdoptionNoteCache<NoteResult>();
   private readonly notices = new Set<Notice>();
   private readonly previews = new InflightPreviews<{ content: null | string; plan: GroupAdoptionPlan }>();
+  private get scans(): ExternalScanCoordinator {
+    return this.host.scans ?? (this.localScans ??= new ExternalScanCoordinator());
+  }
+
   public constructor(private readonly app: App, private readonly pluginId: string, private readonly host: GroupAdoptionHost) {}
   public choices(): AdoptionNoteChoice[] {
     const templates = buildTemplateExclusionMatcher(this.host.settings().templateExcludePatterns);
@@ -129,7 +141,7 @@ export class GroupAdoptionController {
   }
 
   public async execute(plan: GroupAdoptionPlan, content: null | string): Promise<void> {
-    await this.host.mutate(async () => {
+    await this.mutate(!!plan.inspectionPolicy, async (control) => {
       await this.host.assertNoPending?.(plan.folderPath);
       await this.host.assertNoPending?.(plan.expectedFolder);
       if (this.disposed || plan.mutationSequence !== this.host.sequence()) {
@@ -138,7 +150,7 @@ export class GroupAdoptionController {
       this.assertTemplateScope(plan);
       await this.assertNoOverlappingAdoption([plan.folderPath, plan.expectedFolder]);
       const checked = plan.inspectionPolicy ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths) : undefined;
-      const snapshot = checked?.snapshot ?? await this.scan();
+      const snapshot = checked?.snapshot ?? await this.scan(control);
       if (plan.sourcePath && await this.readNote(plan.sourcePath) !== content) {
         throw new Error('Note changed. Preview again.');
       }
@@ -148,12 +160,14 @@ export class GroupAdoptionController {
           plan.folderPath,
           { aliases: frontmatter(content ?? '')['aliases'], path: plan.sourcePath },
           this.host.sequence(),
-          this.host.settings().externalRootIgnorePatterns
+          this.host.settings().externalRootIgnorePatterns,
+          confirmedNoteLayout(plan)
         )
         : buildGroupAdoptionPlan({
           folderPath: plan.folderPath,
           ignorePatterns: this.host.settings().externalRootIgnorePatterns,
           ...(checked ? { inspectionPolicy: checked.inspectionPolicy } : {}),
+          layout: confirmedNoteLayout(plan),
           move: plan.sourcePath !== plan.notePath,
           mutationSequence: this.host.sequence(),
           note: plan.sourcePath ? { aliases: frontmatter(content ?? '')['aliases'], path: plan.sourcePath } : null,
@@ -169,7 +183,7 @@ export class GroupAdoptionController {
       }
       const file = await createGroupJournal(this.journalRoot(), plan, content);
       try {
-        await this.executeJournal(file, false);
+        await this.executeJournal(file, false, [], undefined, control);
       } catch (error: unknown) {
         throw new PendingAdoptionError(file, error);
       }
@@ -198,6 +212,10 @@ export class GroupAdoptionController {
 
   public externalRoot(): string {
     return this.host.settings().externalRootPath;
+  }
+
+  public noteLayout(): NoteLayout {
+    return this.host.settings().noteLayout ?? 'beside';
   }
 
   public open(folder: string, knownMarkerPaths: string[] = []): void {
@@ -229,10 +247,12 @@ export class GroupAdoptionController {
     source: null | string,
     move: boolean,
     signal: AbortSignal,
-    knownMarkerPaths: readonly string[] = []
+    knownMarkerPaths: readonly string[] = [],
+    layout: NoteLayout = this.noteLayout()
   ): Promise<{ content: null | string; plan: GroupAdoptionPlan }> {
-    const key = JSON.stringify([folder, source, move, this.roots(), this.host.settings(), [...knownMarkerPaths].sort(), this.host.sequence()]);
-    return this.previews.run(key, signal, async (shared) => this.inspectPreview(folder, source, move, shared, knownMarkerPaths));
+    const destination = !source || move ? matchingNotePath(this.externalRoot(), folder, layout) : source;
+    const key = JSON.stringify([folder, source, move, destination, this.roots(), this.host.settings(), [...knownMarkerPaths].sort(), this.host.sequence()]);
+    return this.previews.run(key, signal, async (shared) => this.inspectPreview(folder, source, move, shared, knownMarkerPaths, layout));
   }
 
   public async repair(folder: string, direction: 'external' | 'note'): Promise<void> {
@@ -241,21 +261,9 @@ export class GroupAdoptionController {
     const snapshot = await this.scan();
     const binding = repairBinding(snapshot, folder);
     const content = await this.readNote(binding.note);
-    const notePlan = direction === 'note'
-      ? buildNoteRepair(
-        snapshot,
-        folder,
-        { aliases: frontmatter(content)['aliases'], path: binding.note },
-        sequence,
-        this.host.settings().externalRootIgnorePatterns
-      )
-      : undefined;
     const externalPlan = direction === 'external'
       ? buildExternalRepair(snapshot, folder, sequence, this.host.settings().externalRootIgnorePatterns)
       : undefined;
-    if (notePlan) {
-      await this.assertDestination(notePlan);
-    }
     if (this.disposed) {
       return;
     }
@@ -267,23 +275,61 @@ export class GroupAdoptionController {
     modal.titleEl.setText(direction === 'note' ? 'Move note to match external folder' : 'Move external folder to match note');
     modal.contentEl.createEl('p', { text: `Vault: ${snapshot.vaultRoot}\nExternal root: ${snapshot.externalRoot}` });
     modal.contentEl.createEl('p', { text: `Note: ${binding.note}\nExternal folder: ${folder}` });
+    const layout = direction === 'note' ? addNoteLayoutSelector(modal.contentEl, snapshot.externalRoot, folder, this.noteLayout()) : undefined;
+    const destination = modal.contentEl.createEl('p', { text: externalPlan?.markdownReport ?? '' });
     modal.contentEl.createEl('p', {
-      text: notePlan
-        ? `Move only ${binding.note} to ${notePlan.notePath}. Links follow Obsidian settings; the previous name is retained as an alias when renamed.`
-        : externalPlan?.markdownReport ?? ''
-    });
-    modal.contentEl.createEl('p', {
-      text: notePlan ? 'The external folder and UUID remain unchanged.' : 'The entire external folder subtree moves. The note and UUID remain unchanged.'
+      text: layout ? 'The external folder and UUID remain unchanged.' : 'The entire external folder subtree moves. The note and UUID remain unchanged.'
     });
     const status = modal.contentEl.createEl('p');
     const confirm = modal.contentEl.createEl('button', { text: 'Confirm move' });
-    if (notePlan?.descendants.length) {
-      const label = modal.contentEl.createEl('label', { text: `Acknowledge descendant notes: ${notePlan.descendants.join(', ')}` });
-      const checkbox = label.createEl('input', { type: 'checkbox' });
-      confirm.disabled = true;
-      checkbox.onchange = (): void => {
-        confirm.disabled = !checkbox.checked;
+    let notePlan: GroupAdoptionPlan | undefined;
+    if (layout) {
+      const acknowledgment = modal.contentEl.createDiv();
+      let revision = 0;
+      const update = async (): Promise<void> => {
+        const request = ++revision;
+        notePlan = undefined;
+        confirm.disabled = true;
+        acknowledgment.empty();
+        destination.empty();
+        status.setText('Checking destination…');
+        try {
+          const plan = buildNoteRepair(
+            snapshot,
+            folder,
+            { aliases: frontmatter(content)['aliases'], path: binding.note },
+            sequence,
+            this.host.settings().externalRootIgnorePatterns,
+            layout.value === 'inside' ? 'inside' : 'beside'
+          );
+          await this.assertDestination(plan);
+          if (revision !== request) {
+            return;
+          }
+          notePlan = plan;
+          destination.setText(
+            `Move only ${binding.note} to ${plan.notePath}. Links follow Obsidian settings. A renamed note retains its old name as an alias.`
+          );
+          status.setText(plan.warnings.join('\n'));
+          confirm.disabled = plan.descendants.length > 0;
+          if (plan.descendants.length) {
+            const label = acknowledgment.createEl('label', { text: `Acknowledge descendant notes: ${plan.descendants.join(', ')}` });
+            const checkbox = label.createEl('input', { type: 'checkbox' });
+            checkbox.onchange = (): void => {
+              confirm.disabled = !checkbox.checked;
+            };
+          }
+        } catch (error: unknown) {
+          if (request === revision) {
+            status.setText(error instanceof Error ? error.message : String(error));
+          }
+        }
       };
+      layout.onchange = update;
+      await update();
+      if (this.isDisposed()) {
+        return;
+      }
     }
     // eslint-disable-next-line func-style -- Capture the controller for a dialog-local retry.
     const retry = (): void => {
@@ -299,7 +345,16 @@ export class GroupAdoptionController {
       };
     };
     confirm.onclick = (): void => {
+      if (confirm.disabled) {
+        return;
+      }
       confirm.disabled = true;
+      if (layout) {
+        layout.disabled = true;
+      }
+      for (const box of Array.from(modal.contentEl.querySelectorAll('input'))) {
+        box.disabled = true;
+      }
       const execute = async (): Promise<void> => {
         if (notePlan) {
           const result = await this.executeForDialog(notePlan, content);
@@ -324,12 +379,12 @@ export class GroupAdoptionController {
         if (!externalPlan) {
           return;
         }
-        await this.host.mutate(async () => {
+        await this.mutate(false, async (control) => {
           await this.host.assertNoPending?.(folder);
           if (this.disposed || sequence !== this.host.sequence()) {
             throw new Error('Plan is stale. Open a fresh preview.');
           }
-          const fresh = buildExternalRepair(await this.scan(), folder, sequence, this.host.settings().externalRootIgnorePatterns);
+          const fresh = buildExternalRepair(await this.scan(control), folder, sequence, this.host.settings().externalRootIgnorePatterns);
           if (JSON.stringify(fresh.rows) !== JSON.stringify(externalPlan.rows) || await this.readNote(binding.note) !== content) {
             throw new Error('Evidence changed. Open a fresh preview.');
           }
@@ -357,7 +412,8 @@ export class GroupAdoptionController {
   }
 
   public async resume(file: string, acknowledgedDescendants: readonly string[] = [], confirmedScope?: AdoptionInspectionPolicy): Promise<void> {
-    await this.host.mutate(async () => this.executeJournal(file, true, acknowledgedDescendants, confirmedScope));
+    const journal = await readGroupJournal(file);
+    await this.mutate(!!journal.plan.inspectionPolicy, async (control) => this.executeJournal(file, true, acknowledgedDescendants, confirmedScope, control));
     await this.publishCompletion();
   }
 
@@ -424,7 +480,7 @@ export class GroupAdoptionController {
         const verified = row.createEl('button', { text: 'I checked links — verify completion' });
         verified.onclick = (): void => {
           verified.disabled = true;
-          this.host.mutate(async () => {
+          this.mutate(!!journal.plan.inspectionPolicy, async (control) => {
             const current = await readGroupJournal(file);
             if (!current.plan.sourcePath || await this.app.vault.adapter.exists(current.plan.sourcePath)) {
               throw new Error('Original note path still exists. Resolve the move manually first.');
@@ -433,11 +489,11 @@ export class GroupAdoptionController {
             if (identity.kind !== 'valid' || identity.uuid !== current.plan.uuid) {
               throw new Error('Destination identity does not match.');
             }
-            await this.preflightResume(current, acknowledgedDescendants(), confirmedScope);
+            await this.preflightResume(current, acknowledgedDescendants(), confirmedScope, control);
             current.stage = 'verify';
             current.attempted = false;
             await saveGroupJournal(file, current);
-            await this.executeJournal(file);
+            await this.executeJournal(file, true, [], undefined, control);
           }).then(async () => {
             await this.publishCompletion();
             modal.close();
@@ -505,6 +561,12 @@ export class GroupAdoptionController {
     }
   }
 
+  private assertDistinctPaths(plan: GroupAdoptionPlan): void {
+    const patterns = buildTemplateExclusionMatcher(this.host.settings().templateExcludePatterns);
+    const paths = this.app.vault.getMarkdownFiles().map((file) => file.path).filter((file) => !patterns.ignoresRelativeFilePath(file));
+    assertDistinctBindingPaths(plan.notePath, plan.sourcePath, paths, plan.externalRoot);
+  }
+
   private async assertNoOverlappingAdoption(targets: readonly string[], except?: string): Promise<void> {
     await assertNoPendingGroupAdoption(targets, await this.pending(), 'Another pending adoption overlaps this operation', except);
   }
@@ -544,7 +606,8 @@ export class GroupAdoptionController {
     file: string,
     resume = true,
     acknowledgedDescendants: readonly string[] = [],
-    confirmedScope?: AdoptionInspectionPolicy
+    confirmedScope?: AdoptionInspectionPolicy,
+    control?: ExternalScanControl
   ): Promise<void> {
     const journal = await readGroupJournal(file);
     const plan = journal.plan;
@@ -554,7 +617,7 @@ export class GroupAdoptionController {
     }
     try {
       if (resume) {
-        await this.preflightResume(journal, acknowledgedDescendants, confirmedScope);
+        await this.preflightResume(journal, acknowledgedDescendants, confirmedScope, control);
         await save();
       }
       await this.assertNoOverlappingAdoption([plan.folderPath, plan.expectedFolder], file);
@@ -565,6 +628,7 @@ export class GroupAdoptionController {
           }
           this.assertTemplateScope(plan);
           if (!await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid)) {
+            this.assertDistinctPaths(plan);
             await writeMarkerToExistingUnmarkedFolder({ externalRootPath: plan.externalRoot, folderPath: plan.folderPath, uuid: plan.uuid });
           }
         },
@@ -591,6 +655,7 @@ export class GroupAdoptionController {
           }
           await this.assertDestination(plan);
           await this.parents(plan.notePath);
+          this.assertDistinctPaths(plan);
           await this.app.fileManager.renameFile(source, plan.notePath);
         },
         note: async () => {
@@ -606,6 +671,7 @@ export class GroupAdoptionController {
           let note = this.app.vault.getAbstractFileByPath(location);
           if (!plan.sourcePath && !note) {
             await this.parents(location);
+            this.assertDistinctPaths(plan);
             note = await this.app.vault.create(location, `---\nexnf: ${plan.uuid}\n---\n`);
           }
           if (!(note instanceof TFile)) {
@@ -618,6 +684,7 @@ export class GroupAdoptionController {
           }
           if (!prepared) {
             await this.app.fileManager.processFrontMatter(note, (metadata: Record<string, unknown>) => {
+              this.assertDistinctPaths(plan);
               const value = getExnfFrontmatterValue(metadata);
               if (value.kind === 'invalid' || (value.kind === 'valid' && value.uuid !== plan.uuid)) {
                 throw new Error('Note identity changed.');
@@ -641,7 +708,7 @@ export class GroupAdoptionController {
           if (plan.aliases !== null && JSON.stringify(metadata['aliases']) !== JSON.stringify(plan.aliases)) {
             throw new Error('Final note aliases changed.');
           }
-          verified = await this.preflightResume(journal);
+          verified = await this.preflightResume(journal, [], undefined, control);
           if (!await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid)) {
             throw new Error('Marker is missing.');
           }
@@ -675,7 +742,8 @@ export class GroupAdoptionController {
     source: null | string,
     move: boolean,
     signal: AbortSignal,
-    knownMarkerPaths: readonly string[] = []
+    knownMarkerPaths: readonly string[],
+    layout: NoteLayout
   ): Promise<{ content: null | string; plan: GroupAdoptionPlan }> {
     await this.host.assertNoPending?.(folder);
     if (source) {
@@ -683,16 +751,17 @@ export class GroupAdoptionController {
     }
     const content = source ? await this.readNote(source) : null;
     const identity = getExnfFrontmatterValue(frontmatter(content ?? ''));
-    const notePath = !source || move ? matchingNotePath(this.externalRoot(), folder) : source;
+    const notePath = !source || move ? matchingNotePath(this.externalRoot(), folder, layout) : source;
     const expected = deriveExternalFolderPath(notePath, this.externalRoot());
     await this.host.assertNoPending?.(expected);
     await this.assertNoOverlappingAdoption([folder, expected]);
     const checked = identity.kind === 'missing' ? await this.scopedScan(folder, expected, knownMarkerPaths, signal) : undefined;
-    const snapshot = checked?.snapshot ?? await this.scan(signal);
+    const snapshot = checked?.snapshot ?? await this.scan(undefined, signal);
     const plan = buildGroupAdoptionPlan({
       folderPath: folder,
       ignorePatterns: this.host.settings().externalRootIgnorePatterns,
       ...(checked ? { inspectionPolicy: checked.inspectionPolicy } : {}),
+      layout,
       move,
       mutationSequence: this.host.sequence(),
       note: source ? { aliases: frontmatter(content ?? '')['aliases'], path: source } : null,
@@ -731,6 +800,14 @@ export class GroupAdoptionController {
     );
   }
 
+  private async mutate(scoped: boolean, operation: (control?: ExternalScanControl) => Promise<void>): Promise<void> {
+    if (scoped) {
+      await this.host.mutate(operation);
+      return;
+    }
+    await this.scans.run('Checking folder adoption or repair', async (control) => this.host.mutate(async () => operation(control)));
+  }
+
   private async parents(notePath: string): Promise<void> {
     const parts = notePath.split('/').slice(0, -1);
     let parent = '';
@@ -746,7 +823,8 @@ export class GroupAdoptionController {
   private async preflightResume(
     journal: GroupAdoptionJournal,
     acknowledgedDescendants: readonly string[] = [],
-    confirmedScope?: AdoptionInspectionPolicy
+    confirmedScope?: AdoptionInspectionPolicy,
+    control?: ExternalScanControl
   ): Promise<AuditSnapshot> {
     await this.assertPendingRepair(journal.plan);
     const plan = journal.plan;
@@ -760,7 +838,7 @@ export class GroupAdoptionController {
       throw new Error('Roots or ignore settings changed; restore them before resuming.');
     }
     const checked = plan.inspectionPolicy ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths) : undefined;
-    const evidence = checked?.snapshot ?? await this.scan();
+    const evidence = checked?.snapshot ?? await this.scan(control);
     const scan = structuredClone(evidence);
     if (plan.inspectionPolicy) {
       await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid);
@@ -773,12 +851,16 @@ export class GroupAdoptionController {
       folderPath: plan.folderPath,
       ignorePatterns: checked ? this.host.settings().externalRootIgnorePatterns : plan.ignorePatterns,
       ...(checked ? { inspectionPolicy: checked.inspectionPolicy } : {}),
+      layout: confirmedNoteLayout(plan),
       move: currentPath !== plan.notePath,
       mutationSequence: this.host.sequence(),
       note: content === null ? null : { aliases: frontmatter(content)['aliases'], path: currentPath },
       snapshot: buildAdoptionResumeSnapshot(scan, { folderPath: plan.folderPath, notePath: currentPath, uuid: plan.uuid }),
       uuid: plan.uuid
     });
+    if (fresh.notePath !== plan.notePath || normalizePathForIdentity(fresh.expectedFolder) !== normalizePathForIdentity(plan.expectedFolder)) {
+      throw new Error('The confirmed note destination no longer matches the folder. Inspect the interrupted operation.');
+    }
     const additions = fresh.descendants.filter((descendant) => !plan.descendants.includes(descendant));
     if (additions.some((descendant) => !acknowledgedDescendants.includes(descendant))) {
       throw new UnacknowledgedDescendantsError(additions);
@@ -828,12 +910,14 @@ export class GroupAdoptionController {
     return { external, vault };
   }
 
-  private async scan(signal?: AbortSignal): Promise<Awaited<ReturnType<typeof scanAdoptionAudit>>> {
+  private async scan(control?: ExternalScanControl, signal?: AbortSignal): Promise<Awaited<ReturnType<typeof scanAdoptionAudit>>> {
     const roots = this.roots();
-    return scanAdoptionAudit(roots.vault, roots.external, {
-      ...(signal ? { signal } : {}),
-      templateExcludePatterns: [...(this.host.settings().templateExcludePatterns ?? [])]
-    });
+    const inspect = async (reservation: ExternalScanControl): Promise<Awaited<ReturnType<typeof scanAdoptionAudit>>> =>
+      scanAdoptionAudit(roots.vault, roots.external, {
+        ...reservation,
+        templateExcludePatterns: [...(this.host.settings().templateExcludePatterns ?? [])]
+      });
+    return control ? inspect(control) : this.scans.run('Checking folder adoption or repair', inspect, { cancellable: true, ...(signal ? { signal } : {}) });
   }
 
   private async scopedScan(

@@ -23,6 +23,8 @@ import {
 } from './openRecoveryPresentation.ts';
 
 export interface OpenRecoveryModalInput {
+  ambiguous?: boolean;
+  inherited?: boolean;
   onAdoptCandidate: (row: OpenRecoveryCandidateRow) => Promise<void>;
   onAdoptExpected: () => Promise<void>;
   onCreateExpected: () => Promise<void>;
@@ -98,12 +100,7 @@ export class OpenRecoveryModal extends Modal {
       return;
     }
 
-    if (this.input.plan.activeMatches.length !== 1) {
-      actionEl.createSpan({ text: 'Resolve duplicates before opening.' });
-      return;
-    }
-
-    this.renderAsyncButton(actionEl, 'Open', async () => {
+    this.renderAsyncButton(actionEl, this.input.plan.activeMatches.length > 1 ? 'Inspect' : 'Open', async () => {
       await this.input.onOpenFolder(row.folderPath);
     });
   }
@@ -132,7 +129,10 @@ export class OpenRecoveryModal extends Modal {
     rowEl.createEl('td', { text: row.ownerNotePath ?? '-' });
     const actionEl = rowEl.createEl('td');
 
-    if (row.markerStatus !== 'unmarked' || this.input.plan.activeMatches.length > 0 || this.input.plan.errors.length > 0) {
+    if (
+      this.input.inherited || this.input.ambiguous || row.folderPath === this.input.plan.expectedFolderPath || row.markerStatus !== 'unmarked'
+      || this.input.plan.activeMatches.length > 0 || this.input.plan.errors.length > 0
+    ) {
       actionEl.createSpan({ text: row.markerMessage ?? 'Display only.' });
       return;
     }
@@ -181,7 +181,7 @@ export class OpenRecoveryModal extends Modal {
         this.close();
       });
 
-    if (this.input.plan.canCreateExpected) {
+    if (!this.input.ambiguous && !this.input.inherited && this.input.plan.canCreateExpected) {
       this.renderAsyncButton(actionsEl, 'Create expected and open', async () => {
         await this.input.onCreateExpected();
         this.close();
@@ -189,8 +189,8 @@ export class OpenRecoveryModal extends Modal {
       return;
     }
 
-    if (this.input.plan.expectedState.kind === 'unmarked') {
-      this.renderAsyncButton(actionsEl, 'Create missing marker', async () => {
+    if (!this.input.ambiguous && this.input.plan.canAdoptExpected) {
+      this.renderAsyncButton(actionsEl, this.input.inherited ? `Review missing marker for ${this.input.plan.notePath}` : 'Create missing marker', async () => {
         await this.input.onAdoptExpected();
         this.close();
       });

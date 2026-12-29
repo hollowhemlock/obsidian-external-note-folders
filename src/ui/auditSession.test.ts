@@ -195,6 +195,30 @@ describe('audit tab session', () => {
     expect(session.model).toEqual({ ...previous, stale: true });
     expect(previous?.stale).not.toBe(true);
     expect(session.model?.stale).toBe(true);
+    expect(host.status).toHaveBeenLastCalledWith(expect.stringContaining('Results are stale.'), false);
+  });
+  it('preserves diagnostics while a competing scan is busy and never retries a declined request', async () => {
+    const { host } = fixture();
+    const gate = Promise.withResolvers<undefined>();
+    const busy = { message: 'Searching for Alpha', settled: gate.promise };
+    const busyScan = vi.fn(() => undefined as typeof busy | undefined);
+    const observed = vi.fn();
+    const session = new AuditSession({ ...host, busyScan, observed });
+    host.scan.mockRejectedValueOnce(new Error('Read failed'));
+    await session.refresh();
+    const failure = session.failure;
+    expect(failure?.error).toContain('Read failed');
+    busyScan.mockReturnValue(busy);
+    await session.refresh('unfiltered');
+    await session.refreshAfterMutation('filtered');
+    expect(busyScan).toHaveBeenLastCalledWith(true);
+    expect(host.status).toHaveBeenLastCalledWith(expect.stringContaining('Searching for Alpha'), false);
+    busyScan.mockReturnValue(undefined);
+    gate.resolve(undefined);
+    await gate.promise;
+    expect(session.failure).toBe(failure);
+    expect(host.scan).toHaveBeenCalledTimes(1);
+    expect(observed).not.toHaveBeenCalled();
   });
   it('retains first-failure diagnostics during retries and clears them only when an attempt finishes', async () => {
     const { host, session, snapshot } = fixture();

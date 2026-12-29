@@ -14,6 +14,7 @@ export interface LeafGroup {
 export interface LeafNoteMatch {
   absolutePath: string;
   association?: 'exact' | 'exact+uuid' | 'name' | 'uuid';
+  matchedFolders?: string[];
   notePath: string;
   status: string;
 }

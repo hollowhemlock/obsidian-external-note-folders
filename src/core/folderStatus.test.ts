@@ -30,6 +30,26 @@ function fixture(notePath = 'Elsewhere.md'): { folder: string; scan: ReturnType<
   return { folder, scan };
 }
 describe('folder status evidence', () => {
+  it('pairs competing folder notes with their own verified UUID locations', () => {
+    const { folder, scan } = fixture('Folder.md');
+    const moved = path.join(scan.externalRoot, 'Archive');
+    const other = '22222222-2222-4222-8222-222222222222';
+    scan.folders.push(moved);
+    scan.notes.push({
+      hasExnf: true,
+      notePath: path.join(scan.vaultRoot, 'Folder/Folder.md'),
+      relativePath: 'Folder/Folder.md',
+      status: 'valid',
+      uuid: other,
+      value: other
+    });
+    scan.markers.push({ folderPath: moved, format: 'uuid-named', markerPath: path.join(moved, `${other}.exnf`), status: 'valid', uuid: other });
+    scan.vault.bindings.set(other, 'Folder/Folder.md');
+    scan.external.bindings.set(other, moved);
+    const node = buildLeafReport(scan).tree?.find((item) => item.folderPath === folder);
+    expect(node?.conflict).toBe(true);
+    expect(node?.notes).toMatchObject([{ matchedFolders: [folder], notePath: 'Folder.md' }, { matchedFolders: [moved], notePath: 'Folder/Folder.md' }]);
+  });
   it('hides unreadable boundaries without hiding marker warnings or relaxing parent restrictions', () => {
     const { scan } = fixture('Folder.md');
     scan.statusScanMode = 'filtered';

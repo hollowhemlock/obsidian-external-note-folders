@@ -8,6 +8,7 @@ import {
   buildExistingIdentifiedNoteTargets,
   findIdentifiedNoteConflict
 } from './identifiedNoteTargets.ts';
+import { findNotePathConflict } from './notePathConflict.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -82,6 +83,10 @@ export function buildSetupPlan(input: {
   }
 
   const errors = collectTopologyErrors(inspection);
+  const conflict = findNotePathConflict(input.notePath, input.notePaths, inspection.externalRootPath);
+  if (conflict) {
+    errors.push(conflict.message);
+  }
   const reservation = findIdentifiedNoteConflict(
     buildExistingIdentifiedNoteTargets(input.vaultScan, inspection.externalRootPath),
     normalizePathForIdentity(inspection.targetPath)

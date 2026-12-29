@@ -51,6 +51,10 @@ describe('recovery presentation', () => {
     expect(describeRecoveryReason(state)).toContain(reason);
   });
 
+  it('describes a missing path as device-specific without claiming a failed scan', () => {
+    expect(describeRecoveryReason(buildPlan().expectedState)).toContain('on this device');
+  });
+
   it('identifies the actual note, full paths, and marker filename', () => {
     expect(buildRecoveryDetails(buildPlan(), 'Searching in')).toEqual([
       { label: 'Note', value: 'Projects/Alpha.md' },
@@ -77,7 +81,7 @@ describe('recovery presentation', () => {
   it('explains duplicate matches without claiming one was opened', () => {
     const plan = buildPlan({ activeMatches: [FOLDER, path.join(ROOT, 'Copy')].map((folderPath) => ({ externalFolder: folderPath, folderPath, uuid: UUID })) });
     expect(describeRecoveryOutcome(plan, null)).toContain('Multiple folders');
-    expect(describeRecoveryOutcome(plan, null)).toContain('Resolve the duplicate');
+    expect(describeRecoveryOutcome(plan, null)).toContain('Inspect a copy');
   });
 
   it('distinguishes same-name candidates from marker matches', () => {

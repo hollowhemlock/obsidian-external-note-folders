@@ -56,7 +56,7 @@
         "T0",
         "R0"
       ],
-      "notes": "Holds a sandbox recovery scan pending to inspect the actual progress modal, full selectable wrapping paths, marker filename, ignore disclosure, and subsequent no-match result."
+      "notes": "Checks the search question, selectable paths, cancellation control, nonblocking progress and no-match recovery."
     },
     {
       "kind": "semantic-fixture",
@@ -526,6 +526,57 @@
         "J15"
       ],
       "notes": "Existing regression keeps completed journals complete after report publication fails; read-only retry does not repeat adoption."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "supporting-and-unbound-navigation",
+      "testPath": "src/obsidian/FolderNavigation.test.ts",
+      "stateIds": [
+        "V2",
+        "V3",
+        "V10",
+        "V12",
+        "V15",
+        "V21",
+        "T4",
+        "T11",
+        "R2",
+        "R3"
+      ],
+      "notes": "Checks destination, inherited notices, explicit inspection, cache isolation, cancellation and note switches."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "setup-target",
+      "scenario": "distinct-note-paths",
+      "testPath": "src/Plugin.setup.test.ts",
+      "stateIds": [
+        "V11"
+      ],
+      "notes": "Assignment and setup block competing unassigned layouts before writing."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "group-adoption",
+      "scenario": "confirmed-note-layout",
+      "testPath": "src/obsidian/GroupAdoptionController.test.ts",
+      "stateIds": [
+        "V9",
+        "V10",
+        "V11"
+      ],
+      "notes": "Checks explicit layout overrides, resume after preference changes, and inheritance warnings."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "shared-scan-reservation",
+      "testPath": "src/obsidian/ExternalScanCoordinator.test.ts",
+      "stateIds": [
+        "G6"
+      ],
+      "notes": "Reject overlapping traversals and drain cancellation before reuse."
     }
   ],
   "plannedCoverage": []

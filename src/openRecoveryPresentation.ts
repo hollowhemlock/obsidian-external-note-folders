@@ -6,10 +6,10 @@ import { buildExnfMarkerFileName } from './core/marker.ts';
 type RecoveryContext = Pick<OpenExternalFolderRecoveryPlan, 'expectedState' | 'externalRootPath' | 'notePath' | 'uuid'>;
 
 export const RECOVERY_SEARCH_DESCRIPTION =
-  'Searching the external root for a matching .exnf marker file to locate this note’s folder. The search also checks older .exnf markers and folders with the expected name.';
+  'Search the external root for a matching .exnf marker file? EXNF also checks older .exnf markers and folders with the expected name.';
 
 export const RECOVERY_SEARCH_FOOTER =
-  'The search follows your configured ignores and checks for duplicate matches before opening a folder. Broad external roots can take longer. This window will close when the search finishes.';
+  'The search follows your configured ignores and checks for duplicate matches before opening a folder. Broad external roots can take longer. You can keep editing or cancel the search.';
 
 export function buildRecoveryDetails(input: RecoveryContext, rootLabel: string): ModalDetail[] {
   return [
@@ -25,7 +25,7 @@ export function describeRecoveryOutcome(plan: OpenExternalFolderRecoveryPlan, op
     return 'Recovery is blocked by scan errors. Resolve the errors below before opening or associating a folder.';
   }
   if (plan.activeMatches.length > 1) {
-    return 'Multiple folders contain this note’s UUID. Resolve the duplicate matches below before opening a folder.';
+    return 'Multiple folders contain this note’s UUID. Inspect a copy below. No preference will be saved.';
   }
   if (plan.activeMatches.length === 1) {
     return openedFolderPath === plan.activeMatches[0]?.folderPath
@@ -33,7 +33,7 @@ export function describeRecoveryOutcome(plan: OpenExternalFolderRecoveryPlan, op
       : 'A matching external folder was found. You can open it below.';
   }
   return plan.candidateRows.length > 0
-    ? 'No matching .exnf marker was found in the folders checked. Folders with the same name were found; review their markers and ownership before associating one with this note.'
+    ? 'No matching .exnf marker was found in the folders checked. For folders with the same name, review their markers and ownership before associating one with this note.'
     : 'No matching .exnf marker or folder with the expected name was found in the folders checked. Review the available actions below.';
 }
 
@@ -46,7 +46,7 @@ export function describeRecoveryReason(state: RecoveryContext['expectedState']):
     case 'mismatched-marker':
       return 'The expected folder contains a marker with a different identifier.';
     case 'missing':
-      return 'The external folder was not found at its expected location.';
+      return 'The external folder was not found at its expected location on this device. It may have moved or be available on another device.';
     case 'unmarked':
       return 'The expected folder exists, but it has no .exnf marker identifying this note’s folder.';
     default:

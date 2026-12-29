@@ -101,6 +101,7 @@ export function renderFolderDetails(parent: HTMLElement, node: LeafTreeNode, opt
   if (!node.notes.length) {
     reportElement(evidence, 'p', 'No note is associated by expected path or UUID.');
   }
+  renderCompetingNotes();
   paged(evidence, node.notes, (note) => {
     renderNote(evidence, note, `${note.association ?? 'Associated'} note`);
   });
@@ -150,6 +151,29 @@ export function renderFolderDetails(parent: HTMLElement, node: LeafTreeNode, opt
     reportElement(field, 'strong', label);
     reportElement(field, 'span', value, 'leaf-path-value');
     button(field, `Copy ${label.toLowerCase()}`, () => host.copy(value));
+  }
+  function renderCompetingNotes(): void {
+    const competing = node.notes.filter((note) => note.association?.startsWith('exact') === true);
+    if (competing.length > 1) {
+      reportElement(evidence, 'p', 'These notes expect the same folder. Move or rename one to give each a distinct path before binding or repairing.');
+      const folders = new Map<string, string[]>();
+      for (const note of competing) {
+        if (note.matchedFolders?.length === 0) {
+          reportElement(evidence, 'p', `${note.notePath} · No verified folder in this scan.`);
+        }
+        for (const folder of note.matchedFolders ?? []) {
+          const notes = folders.get(folder) ?? [];
+          notes.push(note.notePath);
+          folders.set(folder, notes);
+        }
+      }
+      for (const [folder, notes] of folders) {
+        const pair = reportElement(evidence, 'p', `${notes.join(', ')} → ${folder} `);
+        if (host.openFolder) {
+          button(pair, 'Inspect folder', () => host.openFolder?.(folder));
+        }
+      }
+    }
   }
   function renderNote(target: HTMLElement, note: LeafNoteMatch, label: string): void {
     const item = reportElement(target, 'div', '', 'leaf-note');

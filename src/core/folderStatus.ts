@@ -96,7 +96,7 @@ export function* folderStatusSteps(scan: AuditSnapshot, tree: LeafTreeNode[]): G
       const target = deriveExternalFolderPath(note.relativePath, scan.externalRoot);
       expected.set(note.relativePath, target);
       add(byTarget, identity(target), note);
-      if (note.uuid) {
+      if (note.uuid || (byTarget.get(identity(target))?.length ?? 0) > 1) {
         ensure(target);
       }
     } catch { /* Invalid note paths have no target association. */ }
@@ -129,7 +129,16 @@ export function* folderStatusSteps(scan: AuditSnapshot, tree: LeafTreeNode[]): G
       if (atPath) {
         association = byIdentity ? 'exact+uuid' : 'exact';
       }
-      return { ...match(note), association };
+      const destinations = exact.length > 1 && atPath && note.uuid
+        ? [
+          ...new Set(
+            (foldersByUuid.get(note.uuid) ?? []).filter((folder) =>
+              markers.get(identity(folder))?.some((marker) => marker.uuid === note.uuid && marker.status === 'valid') === true
+            )
+          )
+        ]
+        : undefined;
+      return { ...match(note), association, ...(destinations ? { matchedFolders: destinations } : {}) };
     });
     node.searchText = [node.relativePath, ...notes.map((note) => note.relativePath)].join('\n').toLowerCase();
     const valid = notes.filter((note) => !!note.uuid);

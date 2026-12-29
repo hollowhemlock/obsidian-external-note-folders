@@ -1,0 +1,143 @@
+import type {
+  App,
+  FileSystemAdapter
+} from 'obsidian';
+
+// eslint-disable-next-line import-x/no-nodejs-modules -- Store only relative paths inside the configured desktop root.
+import path from 'node:path';
+
+import type { ExternalScanResult } from '../core/verify.ts';
+
+import {
+  assertPathIsWithinRoot,
+  normalizePathForIdentity as identity
+} from '../core/pathPolicy.ts';
+import { isCanonicalUuid } from '../core/uuid.ts';
+
+/** Positive observations only. Never infer absence from a partial or filtered scan. */
+export class FolderLocations {
+  private readonly roots = new Map<string, Map<string, Set<string>>>();
+
+  public constructor(private readonly app: App) {}
+
+  public checked(root: string, uuid: string, folder: string, matches: boolean): void {
+    const entries = this.entries(root);
+    if (matches) {
+      if (this.add(entries, root, uuid, folder)) {
+        this.save(root);
+      }
+      return;
+    }
+    const paths = entries.get(uuid);
+    if (!paths) {
+      return;
+    }
+    for (const relative of paths) {
+      if (path.resolve(root, relative) === folder) {
+        paths.delete(relative);
+        this.save(root);
+      }
+    }
+  }
+
+  public known(root: string, uuid: string): string[] {
+    if (!path.isAbsolute(root)) {
+      return [];
+    }
+    return [...this.entries(root).get(uuid) ?? []].map((relative) => path.resolve(root, relative));
+  }
+
+  public observed(scan: ExternalScanResult): void {
+    if (!path.isAbsolute(scan.rootPath)) {
+      return;
+    }
+    const entries = this.entries(scan.rootPath);
+    let changed = false;
+    for (const [uuid, folder] of scan.bindings) {
+      for (const match of scan.duplicatePaths.get(uuid) ?? [folder]) {
+        changed = this.add(entries, scan.rootPath, uuid, match) || changed;
+      }
+    }
+    if (changed) {
+      this.save(scan.rootPath);
+    }
+  }
+
+  private add(entries: Map<string, Set<string>>, root: string, uuid: string, folder: string): boolean {
+    if (!isCanonicalUuid(uuid)) {
+      return false;
+    }
+    try {
+      assertPathIsWithinRoot(root, folder);
+    } catch {
+      return false;
+    }
+    const paths = entries.get(uuid) ?? new Set<string>();
+    const relative = path.relative(root, folder);
+    if (paths.has(relative)) {
+      return false;
+    }
+    paths.add(relative);
+    entries.set(uuid, paths);
+    return true;
+  }
+
+  private entries(root: string): Map<string, Set<string>> {
+    const key = this.key(root);
+    const cached = this.roots.get(key);
+    if (cached) {
+      return cached;
+    }
+    const entries = new Map<string, Set<string>>();
+    this.roots.set(key, entries);
+    try {
+      const local: Partial<App> = this.app;
+      const data: unknown = local.loadLocalStorage
+        ? local.loadLocalStorage(key)
+        : JSON.parse(globalThis.localStorage.getItem(this.legacyKey(key)) ?? 'null');
+      if (data && typeof data === 'object') {
+        for (const [uuid, values] of Object.entries(data)) {
+          if (Array.isArray(values)) {
+            for (const value of values) {
+              if (typeof value === 'string' && !path.isAbsolute(value) && !value.includes('\0') && !value.split(/[\\/]/u).includes('..')) {
+                this.add(entries, root, uuid, path.resolve(root, value));
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      // A missing or corrupt local cache must not prevent navigation.
+    }
+    return entries;
+  }
+
+  private key(root: string): string {
+    return `external-note-folders:locations:${identity(path.resolve(root))}`;
+  }
+
+  // Obsidian 1.8.0–1.8.6 lacks the vault-scoped helpers. Never fall back to the non-unique vault name.
+  private legacyKey(key: string): string {
+    const adapter = this.app.vault.adapter as Partial<FileSystemAdapter>;
+    const base = adapter.getBasePath?.();
+    if (!base || !path.isAbsolute(base)) {
+      throw new Error('No vault path available for local storage.');
+    }
+    return JSON.stringify([base, key]);
+  }
+
+  private save(root: string): void {
+    try {
+      const key = this.key(root);
+      const data = Object.fromEntries([...this.entries(root)].map(([uuid, paths]) => [uuid, [...paths]]));
+      const local: Partial<App> = this.app;
+      if (local.saveLocalStorage) {
+        local.saveLocalStorage(key, data);
+      } else {
+        globalThis.localStorage.setItem(this.legacyKey(key), JSON.stringify(data));
+      }
+    } catch {
+      // Keep in-memory conflict evidence even when local storage is full.
+    }
+  }
+}

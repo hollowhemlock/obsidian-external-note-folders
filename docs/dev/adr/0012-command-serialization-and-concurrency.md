@@ -42,6 +42,21 @@ The plugin enforces a single-flight command lock for mutation-capable commands.
   the plan is stale and execution is rejected, prompting the user to run a fresh dry-run.
 - Lock lifecycle is explicit: acquire before preflight, release only after success/failure finalization.
 
+### Broad external scans
+
+One coordinator per plugin instance limits broad traversal across Open, Setup,
+Status tabs, adoption, repair, migration, drift, suggestions and reconciliation.
+It covers both scanners regardless of filtering. A confirmed operation needing
+multiple scans holds the reservation from preflight through required verification.
+Release it before waiting for a user decision. Keep direct folder probes, scoped
+inspections, remembered-location checks and vault-only work available.
+
+Show the current operation and progress to a competing caller. End the new
+request and allow manual retry. A cancelled traversal retains its reservation
+until pending reads drain. A deferred post-write status refresh may run once
+after the reservation clears. Keep the previous results visibly stale and
+preserve the scan mode. This exception never queues user commands.
+
 ### Consequences
 
 ### Positive

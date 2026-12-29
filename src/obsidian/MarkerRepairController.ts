@@ -78,14 +78,15 @@ export class MarkerRepairController {
     this.dialogs.clear();
   }
 
-  public async execute(plan: MarkerRepairPlan, journalPath?: string, signal?: AbortSignal): Promise<void> {
+  public async execute(plan: MarkerRepairPlan, journalPath?: string, signal?: AbortSignal, validate?: () => Promise<void>): Promise<void> {
     await this.host.mutate(async () => {
       if (plan.mutationSequence !== this.host.sequence()) {
         throw new Error('Repair preview is stale. Preview again.');
       }
       await this.host.assertNoPending(plan.targetPath, journalPath);
       await this.revalidate(plan, signal);
-      const operations = this.operations(plan, signal);
+      await validate?.();
+      const operations = this.operations(plan, signal, validate);
       if (journalPath) {
         await updateMarkerRepairJournal(journalPath, plan);
       }
@@ -103,7 +104,7 @@ export class MarkerRepairController {
     return (await listIncompleteSetupJournals(this.host.journalRoot())).filter((journal) => journal.action === 'create-missing-marker');
   }
 
-  public async preview(notePath: string, targetPath: string, knownFolders: string[] = [], journalPath?: string): Promise<void> {
+  public async preview(notePath: string, targetPath: string, knownFolders: string[] = [], journalPath?: string, validate?: () => Promise<void>): Promise<void> {
     const modal = new Modal(this.app);
     const abort = new AbortController();
     this.dialogs.add(modal);
@@ -159,7 +160,7 @@ export class MarkerRepairController {
       confirm.disabled = plan.errors.length > 0;
       confirm.onclick = (): void => {
         confirm.disabled = true;
-        this.execute(plan, journalPath, abort.signal).then(async () => {
+        this.execute(plan, journalPath, abort.signal, validate).then(async () => {
           modal.close();
           await this.host.refresh();
         }).catch((error: unknown) => {
@@ -169,7 +170,7 @@ export class MarkerRepairController {
             this.pending().then(async (pending) => {
               const journal = pending.find((item) => item.notePath === notePath);
               modal.close();
-              await this.preview(notePath, targetPath, knownFolders, journal?.journalPath);
+              await this.preview(notePath, targetPath, knownFolders, journal?.journalPath, validate);
             }).catch((failure: unknown) => {
               status.setText(String(failure));
             });
@@ -209,7 +210,7 @@ export class MarkerRepairController {
     };
   }
 
-  private operations(plan: MarkerRepairPlan, signal?: AbortSignal): SetupExecutionOperations {
+  private operations(plan: MarkerRepairPlan, signal?: AbortSignal, validate?: () => Promise<void>): SetupExecutionOperations {
     async function forbidden(): Promise<void> {
       throw new Error('Marker repair cannot create folders or write notes.');
     }
@@ -228,6 +229,7 @@ export class MarkerRepairController {
         if (selected.identity.kind !== 'valid' || selected.identity.uuid !== plan.uuid) {
           throw new Error('Note identity changed before marker creation.');
         }
+        await validate?.();
         signal?.throwIfAborted();
         if (!fresh.markerPresent) {
           try {

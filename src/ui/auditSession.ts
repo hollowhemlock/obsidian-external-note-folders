@@ -22,8 +22,10 @@ export interface AuditMutationState {
 export interface AuditSessionHost {
   actionStatus?: (message: string, busy: boolean) => void;
   analyze: (snapshot: AuditSnapshot, signal: AbortSignal) => Promise<LeafReportModel>;
+  busyScan?: (notify: boolean) => { message: string; settled: Promise<void> } | undefined;
   configuration?: () => { ignorePatterns: string[]; templatePatterns: string[] };
   mutationState: () => AuditMutationState;
+  observed?: (snapshot: AuditSnapshot) => void;
   scan: (options: AuditScanOptions) => Promise<AuditSnapshot>;
   scanContext?: () => ScanContext;
   scanFailure?: (failure: null | ScanFailure) => void;
@@ -48,6 +50,7 @@ export class AuditSession {
   private revision = 0;
   private scanning = false;
   private updates: Promise<void> = Promise.resolve();
+  private waitingForScan: Promise<void> | undefined;
 
   public constructor(private readonly host: AuditSessionHost) {
   }
@@ -76,7 +79,7 @@ export class AuditSession {
         ...analyzed,
         mutationWarning: previous.mutationWarning,
         revision: this.revision + 1,
-        stale: previous.stale ?? false,
+        stale: this.model?.stale ?? false,
         verifiedChanges: [...(previous.verifiedChanges ?? []), {
           folders: change.affectedFolders,
           operationId: change.operationId,
@@ -100,6 +103,7 @@ export class AuditSession {
         await apply();
       } finally {
         this.applying = false;
+        await this.flushPendingRefresh();
       }
     });
     this.updates = next.catch(() => undefined);
@@ -116,7 +120,7 @@ export class AuditSession {
   }
 
   public async refresh(statusScanMode: import('../core/auditTypes.ts').StatusScanMode = 'filtered'): Promise<void> {
-    if (this.controller || this.applying || this.isDisposed()) {
+    if (!this.canScan()) {
       return;
     }
     const controller = new AbortController();
@@ -127,7 +131,7 @@ export class AuditSession {
     this.scanning = true;
     let lastProgress = 0;
     let context: ScanContext = {};
-    this.host.status('Scanning physical roots…', true);
+    this.scanStatus('Scanning physical roots…', true);
     try {
       context = this.host.scanContext?.() ?? {};
       const snapshot = await this.host.scan({
@@ -136,7 +140,7 @@ export class AuditSession {
             return;
           }
           lastProgress = performance.now();
-          this.host.status(
+          this.scanStatus(
             `Scanning: ${counts.directories.toLocaleString()} folders · ${counts.notes.toLocaleString()} notes · ${counts.markers.toLocaleString()} markers`,
             true
           );
@@ -146,13 +150,13 @@ export class AuditSession {
       });
       controller.signal.throwIfAborted();
       assertReadableRoots(snapshot);
-      this.host.status('Analyzing leaf folders…', true);
+      this.scanStatus('Analyzing leaf folders…', true);
       const model = await this.host.analyze(snapshot, controller.signal);
       controller.signal.throwIfAborted();
       const after = this.host.mutationState();
       model.mutationWarning = mutationOverlaps(before, after);
       if (this.scanSuperseded(startedRevision, model)) {
-        this.host.status('Scan superseded by a mutation. Verified working results retained.', false);
+        this.scanStatus('Scan superseded by a mutation. Verified working results retained.', false);
         return;
       }
       if (this.disposed || this.pendingRefresh) {
@@ -172,6 +176,7 @@ export class AuditSession {
       this.mutationRevision = after.sequence;
       this.completed.clear();
       this.setFailure(null);
+      this.host.observed?.(snapshot);
       this.host.status(
         scanProblemSummary(snapshot.issues)
           ? 'Scan complete with warnings. See Scan details for scan problems.'
@@ -180,8 +185,9 @@ export class AuditSession {
       );
     } catch (error: unknown) {
       if (!this.isDisposed()) {
-        this.setFailure(controller.signal.aborted ? null : createScanFailure(error, context, statusScanMode, !!this.snapshot));
-        this.host.status(scanAttemptStatus(controller.signal.aborted, !!this.snapshot, startedRevision !== this.revision), false);
+        const cancelled = controller.signal.aborted || (error instanceof Error && error.name === 'AbortError');
+        this.setFailure(cancelled ? null : createScanFailure(error, context, statusScanMode, !!this.snapshot));
+        this.scanStatus(scanAttemptStatus(cancelled, !!this.snapshot, startedRevision !== this.revision), false);
       }
     } finally {
       this.scanning = false;
@@ -194,10 +200,19 @@ export class AuditSession {
 
   /** Coalesce a required refresh after active scans or exports finish. */
   public async refreshAfterMutation(statusScanMode: import('../core/auditTypes.ts').StatusScanMode): Promise<void> {
+    if (this.disposed || (!this.model && !this.scanning)) {
+      return;
+    }
     if (this.model) {
       this.model = { ...this.model, stale: true };
     }
     this.pendingRefresh = statusScanMode;
+    if (this.controller) {
+      this.scanStatus('Waiting to refresh after the current operation.', true);
+      if (this.scanning) {
+        this.controller.abort();
+      }
+    }
     await this.flushPendingRefresh();
   }
 
@@ -260,12 +275,41 @@ export class AuditSession {
     }
   }
 
+  private canScan(): boolean {
+    if (this.controller || this.applying || this.isDisposed()) {
+      return false;
+    }
+    const busy = this.host.busyScan?.(true);
+    if (busy) {
+      this.scanStatus(`${busy.message}. Try again when the scan finishes.`, false);
+      return false;
+    }
+    return true;
+  }
+
   private exportStatus(message: string, busy: boolean): void {
     (this.host.actionStatus ?? this.host.status)(message, busy);
   }
 
   private async flushPendingRefresh(): Promise<void> {
-    if (this.controller || this.disposed || !this.pendingRefresh) {
+    if (this.controller || this.applying || this.disposed || !this.pendingRefresh) {
+      return;
+    }
+    // Only a required post-repair refresh may wait for a scan in another tab or command.
+    const busy = this.host.busyScan?.(false);
+    if (busy) {
+      if (this.waitingForScan !== busy.settled) {
+        this.waitingForScan = busy.settled;
+        this.scanStatus(`Waiting to refresh after ${busy.message}.`, false);
+        busy.settled.then(async () => {
+          this.waitingForScan = undefined;
+          await this.flushPendingRefresh();
+        }).catch((error: unknown) => {
+          if (!this.disposed) {
+            this.host.status(`Results are stale. Refresh failed. ${String(error)}`, false);
+          }
+        });
+      }
       return;
     }
     const mode = this.pendingRefresh;
@@ -275,6 +319,10 @@ export class AuditSession {
 
   private isDisposed(): boolean {
     return this.disposed;
+  }
+
+  private scanStatus(message: string, busy: boolean): void {
+    this.host.status(this.model?.stale ? `Results are stale. ${message}` : message, busy);
   }
 
   private scanSuperseded(startedRevision: number, model: LeafReportModel): boolean {

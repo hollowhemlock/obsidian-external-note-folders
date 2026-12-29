@@ -134,6 +134,15 @@ async function fixture(): Promise<Fixture> {
   };
 }
 describe('shared marker repair service', () => {
+  it('checks the supporting note again immediately before creating the marker', async () => {
+    const f = await fixture();
+    const plan = await f.controller.check(f.context);
+    const validate = vi.fn(async () => undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Inherited owner changed'));
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow('Inherited owner changed');
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+    expect(await readFile(path.join(f.vault, 'Alpha.md'), 'utf8')).toBe(f.content);
+  });
   it('repairs the supplied four-exclusion case without changing the note or payload', async () => {
     const f = await fixture();
     const plan = await f.controller.check(f.context);

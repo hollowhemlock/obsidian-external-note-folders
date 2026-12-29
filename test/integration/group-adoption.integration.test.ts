@@ -30,26 +30,41 @@ describe('folder group adoption in Obsidian', () => {
       const plugin=app.plugins.plugins[${JSON.stringify(id)}];const c=plugin.groupAdoption;
       const fs=require('fs');const path=require('path');const crypto=require('crypto');
       const outcomes=[];
-      for(const direction of ['note','external']) {
-        const suffix=Date.now().toString()+direction;const uuid=crypto.randomUUID();
+      for(const [direction,layout] of [['note','beside'],['note','inside'],['external',null]]) {
+        const suffix=Date.now().toString()+direction+layout;const uuid=crypto.randomUUID();
         const oldName='RepairOld'+suffix;const folderName='RepairFolder'+suffix;
         const note=oldName+'.md';const folder=path.join(plugin.settings.externalRootPath,folderName);
         await app.vault.create(note,'---\\nexnf: '+uuid+'\\n---\\nPreserve body');fs.mkdirSync(folder);fs.writeFileSync(path.join(folder,uuid+'.exnf'),'');
+        await app.vault.createFolder(oldName);
+        const research=oldName+'/Research.md';
+        await app.vault.create(research,'Supporting note');
         await c.repair(folder,direction);
         const modal=Array.from(document.querySelectorAll('.modal')).at(-1);
         const untouched=!!app.vault.getAbstractFileByPath(note)&&fs.existsSync(folder);
-        Array.from(modal.querySelectorAll('button')).find(b=>b.textContent==='Confirm move').click();
-        const target=direction==='note'?folderName+'.md':path.join(plugin.settings.externalRootPath,oldName);
+        const select=modal.querySelector('select[aria-label="Note layout"]');
+        const confirm=Array.from(modal.querySelectorAll('button')).find(b=>b.textContent==='Confirm move');
+        const defaultLayout=direction==='note'?select.value==='beside':!select;
+        if(layout==='inside'){
+          select.value=layout;select.dispatchEvent(new Event('change'));
+          if(!confirm.disabled)throw new Error('A layout change must invalidate the previous confirmation.');
+          for(let i=0;i<200&&confirm.disabled;i++)await new Promise(r=>setTimeout(r,50));
+        }
+        const target=direction==='note'?(layout==='inside'?folderName+'/':'')+folderName+'.md':path.join(plugin.settings.externalRootPath,oldName);
+        const warned=direction==='external'||(modal.textContent.includes(research)&&modal.textContent.includes('to '+target));
+        confirm.click();
         for(let i=0;i<200;i++){if(direction==='note'?!!app.vault.getAbstractFileByPath(target):fs.existsSync(target))break;await new Promise(r=>setTimeout(r,50));}
         const moved=direction==='note'?!!app.vault.getAbstractFileByPath(target):fs.existsSync(target);
-        outcomes.push({direction,untouched,moved});
+        outcomes.push({direction,untouched,moved,defaultLayout,warned,unmovedChild:!!app.vault.getAbstractFileByPath(research)});
         for(let i=0;i<200&&plugin.isMutationInProgress;i++)await new Promise(r=>setTimeout(r,50));
         document.querySelectorAll('.modal-close-button').forEach(b=>b.click());
       }
       return JSON.stringify(outcomes);
     })()`);
-    expect(result.match(/"untouched":true/gu), result).toHaveLength(2);
-    expect(result.match(/"moved":true/gu), result).toHaveLength(2);
+    expect(result.match(/"untouched":true/gu), result).toHaveLength(3);
+    expect(result.match(/"moved":true/gu), result).toHaveLength(3);
+    expect(result.match(/"defaultLayout":true/gu), result).toHaveLength(3);
+    expect(result.match(/"warned":true/gu), result).toHaveLength(3);
+    expect(result.match(/"unmovedChild":true/gu), result).toHaveLength(3);
   }, 60_000);
 
   it('automatically previews input and modes with a permanent confirmation footer', async () => {
@@ -66,10 +81,16 @@ describe('folder group adoption in Obsidian', () => {
       const wait=async()=>{for(let i=0;i<200 && confirm.disabled;i++)await new Promise(r=>setTimeout(r,50));};
       const initial=confirm.disabled && !button('Preview adoption') && !modal.querySelector('[role=listbox]').hidden;
       await wait();const automatic=!confirm.disabled && modal.querySelector('.exnf-adoption-footer').contains(confirm) && getComputedStyle(button('Retry checks')).display==='none' && getComputedStyle(button('Resume folder adoption…')).display==='none';
+      const layout=modal.querySelector('select[aria-label="Note layout"]');
+      layout.value='inside';layout.dispatchEvent(new Event('change'));
+      const pendingLayout=confirm.disabled;
+      await wait();
+      const inside=pendingLayout && !confirm.disabled && modal.querySelector('dd').textContent.includes('NoSuggestions'+suffix+'/NoSuggestions'+suffix+'.md');
+      layout.value='beside';layout.dispatchEvent(new Event('change'));await wait();
       input.value='missing-'+suffix;input.dispatchEvent(new Event('input'));
       const invalid=confirm.disabled && button('Open note').disabled && button('Bind without moving').disabled && button('Move note to match folder').disabled;
       input.value=note.slice(0,-3);input.dispatchEvent(new Event('input'));await wait();
-      const resolved=!confirm.disabled && !button('Open note').disabled && !button('Create new note').disabled;
+      const resolved=!confirm.disabled && !button('Open note').disabled && !button('Create new note').disabled && layout.hidden;
       button('Move note to match folder').click();const invalidated=confirm.disabled;await wait();
       const moved=modal.textContent.includes('Bind and move the note') && button('Move note to match folder').getAttribute('aria-checked')==='true';
       input.focus();input.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true}));
@@ -77,9 +98,9 @@ describe('folder group adoption in Obsidian', () => {
       button('Clear').click();await wait();
       const cleared=input.value==='' && button('Create new note').getAttribute('aria-checked')==='true';
       const unchanged=(await app.vault.read(app.vault.getAbstractFileByPath(note)))==='Keep unchanged.';
-      confirm.click();for(let i=0;i<200 && modal.isConnected;i++)await new Promise(r=>setTimeout(r,50));const created=!!app.vault.getAbstractFileByPath('NoSuggestions'+suffix+'.md') && fs.readdirSync(folder).some(n=>n.endsWith('.exnf'));return JSON.stringify({initial,automatic,invalid,resolved,invalidated,moved,noMutation,cleared,unchanged,created});
+      confirm.click();for(let i=0;i<200 && modal.isConnected;i++)await new Promise(r=>setTimeout(r,50));const created=!!app.vault.getAbstractFileByPath('NoSuggestions'+suffix+'.md') && fs.readdirSync(folder).some(n=>n.endsWith('.exnf'));return JSON.stringify({initial,automatic,inside,invalid,resolved,invalidated,moved,noMutation,cleared,unchanged,created});
     })()`);
-    for (const key of ['initial', 'automatic', 'invalid', 'resolved', 'invalidated', 'moved', 'noMutation', 'cleared', 'unchanged', 'created']) {
+    for (const key of ['initial', 'automatic', 'inside', 'invalid', 'resolved', 'invalidated', 'moved', 'noMutation', 'cleared', 'unchanged', 'created']) {
       expect(result).toContain(`"${key}":true`);
     }
   }, 60_000);

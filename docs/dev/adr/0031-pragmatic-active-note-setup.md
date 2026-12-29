@@ -30,7 +30,17 @@ or inaccessible evidence, and no other vault owner. This is a narrow recovery
 exception to ADR-0008, not automatic reverse reconciliation.
 
 `Assign external folder identifier` remains vault-only. `Open external folder`
-still never creates note identity.
+still never creates note identity. Both assignment and setup require distinct
+expected paths among eligible notes, even when neither layout has a UUID.
+Assignment uses vault path derivation without checking external availability.
+Recheck before effects and on resume. Preserve any interrupted work if another
+note now claims the destination.
+
+A supporting note can request a marker-only preview for one unambiguous
+enclosing owner. Name the owner, its UUID, target and exact marker. Require
+explicit confirmation and recheck inheritance, owner, root, target and known
+locations before writing. Neither note is changed. Never create a folder or
+adopt a different candidate through this supporting-note action.
 
 Setup uses a separate journal whose stages name the next operation:
 `folder-create`, `marker-write`, `frontmatter-write`, and `complete`. Resume

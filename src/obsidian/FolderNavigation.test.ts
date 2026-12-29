@@ -1,0 +1,428 @@
+import type { App } from 'obsidian';
+import type {
+  Mock,
+  MockInstance
+} from 'vitest';
+
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile
+} from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  afterEach,
+  describe,
+  expect,
+  it,
+  vi
+} from 'vitest';
+
+import type { RecoveryActions } from './FolderNavigation.ts';
+
+import {
+  DEFAULT_SETTINGS,
+  navigationSettings
+} from '../PluginSettings.ts';
+import { navigationFolderExists } from '../storage/boundExternalFolder.ts';
+import { scanExternalRoot } from '../storage/scanExternalRoot.ts';
+import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
+import { FolderLocations } from './FolderLocations.ts';
+import { FolderNavigation } from './FolderNavigation.ts';
+import { NavigationUi } from './NavigationUi.ts';
+
+vi.mock('../storage/boundExternalFolder.ts', async (original) => {
+  const actual = await original<typeof import('../storage/boundExternalFolder.ts')>();
+  return { ...actual, navigationFolderExists: vi.fn(actual.navigationFolderExists) };
+});
+vi.mock('../storage/scanExternalRoot.ts', async (original) => {
+  const actual = await original<typeof import('../storage/scanExternalRoot.ts')>();
+  return { ...actual, scanExternalRoot: vi.fn(actual.scanExternalRoot) };
+});
+
+const uuid = '123e4567-e89b-42d3-a456-426614174000';
+const other = '223e4567-e89b-42d3-a456-426614174000';
+const owner = 'Alpha.md';
+const child = 'Alpha/Research.md';
+const roots: string[] = [];
+
+interface Fixture {
+  app: App;
+  ask: MockInstance<NavigationUi['ask']>;
+  busy: ReturnType<typeof vi.fn>;
+  compare: MockInstance<NavigationUi['compare']>;
+  dismiss: ReturnType<typeof vi.fn>;
+  host: {
+    active: ReturnType<typeof vi.fn<() => string>>;
+    locations: FolderLocations;
+    open: ReturnType<typeof vi.fn<(folder: string) => Promise<undefined>>>;
+    recover: Mock<(plan: unknown, actions: RecoveryActions) => void>;
+    repair: Mock<(ownerPath: string, folder: string, validate: () => Promise<void>) => Promise<void>>;
+    scans: ExternalScanCoordinator;
+    settings: () => typeof DEFAULT_SETTINGS;
+    ui: NavigationUi;
+  };
+  mark: (name: string, id?: string) => Promise<string>;
+  nav: FolderNavigation;
+  notes: Map<string, string>;
+  notify: MockInstance<NavigationUi['notify']>;
+  offer: MockInstance<NavigationUi['offer']>;
+  progress: MockInstance<NavigationUi['progress']>;
+  root: string;
+  scan: ReturnType<typeof vi.mocked<typeof scanExternalRoot>>;
+  settings: typeof DEFAULT_SETTINGS;
+  store: Map<string, unknown>;
+  write: ReturnType<typeof vi.fn>;
+}
+
+async function fixture(source = child): Promise<Fixture> {
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'exnf-nav-')));
+  roots.push(root);
+  const notes = new Map([[owner, note()], [source, source === owner ? note() : 'Research']]);
+  const store = new Map<string, unknown>();
+  const write = vi.fn();
+  const app = {
+    loadLocalStorage: (key: string): unknown => store.get(key),
+    metadataCache: { getFileCache: () => undefined },
+    saveLocalStorage: (key: string, value: unknown): void => {
+      store.set(key, value);
+    },
+    vault: {
+      adapter: {
+        list: async () => ({ files: [...notes.keys()], folders: [] }),
+        read: async (file: string) => {
+          const content = notes.get(file);
+          if (content === undefined) {
+            throw new Error('Note unavailable');
+          }
+          return content;
+        },
+        write
+      },
+      getAbstractFileByPath: (file: string) => notes.has(file) ? { path: file } : null,
+      getMarkdownFiles: () => [...notes.keys()].map((file) => ({ path: file }))
+    }
+  } as unknown as App;
+  const ui = new NavigationUi(app);
+  const ask = vi.spyOn(ui, 'ask').mockImplementation(() => undefined);
+  const notify = vi.spyOn(ui, 'notify').mockImplementation(() => undefined);
+  const compare = vi.spyOn(ui, 'compare').mockImplementation(() => undefined);
+  const offer = vi.spyOn(ui, 'offer').mockImplementation(() => undefined);
+  const dismiss = vi.fn();
+  const progress = vi.spyOn(ui, 'progress').mockReturnValue(dismiss);
+  const scan = vi.mocked(scanExternalRoot);
+  const settings = { ...DEFAULT_SETTINGS, externalRootPath: root };
+  const busy = vi.fn();
+  const host = {
+    active: vi.fn(() => source),
+    locations: new FolderLocations(app),
+    open: vi.fn(async (_folder: string) => undefined),
+    recover: vi.fn<(plan: unknown, actions: RecoveryActions) => void>(),
+    repair: vi.fn<(ownerPath: string, folder: string, validate: () => Promise<void>) => Promise<void>>(),
+    scans: new ExternalScanCoordinator(busy),
+    settings: (): typeof DEFAULT_SETTINGS => settings,
+    ui
+  };
+  const nav = new FolderNavigation(app, host);
+  async function mark(name: string, id = uuid): Promise<string> {
+    const folder = path.join(root, name);
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, `${id}.exnf`), '');
+    return folder;
+  }
+  return { app, ask, busy, compare, dismiss, host, mark, nav, notes, notify, offer, progress, root, scan, settings, store, write };
+}
+function note(id = uuid): string {
+  return `---\nexnf: ${id}\n---\nBody`;
+}
+afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  await Promise.all(roots.splice(0).map(async (root) => rm(root, { force: true, recursive: true })));
+});
+
+describe('Open external folder', () => {
+  it.each([owner, 'Alpha/Alpha.md'])('opens only the enclosing folder for %s even with a matching child and notices off', async (file) => {
+    const f = await fixture();
+    f.notes.delete(owner);
+    f.notes.set(file, note());
+    f.settings.showInheritedNotices = false;
+    const folder = await f.mark('Alpha');
+    const competitor = path.join(folder, 'Research');
+    await mkdir(competitor);
+    await f.nav.open(child);
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    expect(f.notify).toHaveBeenCalledOnce();
+    expect(f.notify.mock.calls[0]?.[0]).toContain(competitor);
+    expect(f.notify.mock.calls[0]?.[0]).toContain(file);
+    expect(f.scan).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+    expect(await readdir(folder)).toEqual(expect.arrayContaining(['Research', `${uuid}.exnf`]));
+    expect(await readdir(competitor)).toEqual([]);
+  });
+  it('launches before a slow child check, with optional routine notices', async () => {
+    const source = 'Alpha/assets/Diagram.md';
+    const f = await fixture(source);
+    const folder = await f.mark('Alpha');
+    const pending = Promise.withResolvers<boolean>();
+    const probe = vi.mocked(navigationFolderExists).mockReturnValueOnce(pending.promise);
+    const opening = f.nav.open(source);
+    await vi.waitFor(() => {
+      expect(probe).toHaveBeenCalled();
+    });
+    expect(f.host.open).toHaveBeenCalledWith(folder);
+    pending.resolve(false);
+    await opening;
+    expect(f.notify).toHaveBeenCalledOnce();
+    f.settings.showInheritedNotices = false;
+    await f.nav.open(source);
+    expect(f.notify).toHaveBeenCalledOnce();
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it('opens an unbound structural parent without scanning or binding', async () => {
+    const f = await fixture('Software.md');
+    const folder = path.join(f.root, 'Software');
+    await f.mark('Software/Alpha');
+    await f.nav.open('Software.md');
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    expect(f.scan).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+    expect(await readdir(folder)).toEqual(['Alpha']);
+  });
+  it('waits for a choice when another note owns a path and rejects duplicate owners', async () => {
+    const f = await fixture('Software.md');
+    const folder = await f.mark('Software');
+    await f.nav.open('Software.md');
+    expect(f.host.open).not.toHaveBeenCalled();
+    const [, message, rows] = f.compare.mock.calls[0]!;
+    expect(message).toContain(owner);
+    expect(rows[0]?.actions.map((a) => a.label)).toEqual(['Open folder', 'Open Alpha.md']);
+    await rows[0]?.actions[0]?.run();
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    f.notes.set('Other.md', note());
+    for (const action of rows[0]!.actions) {
+      await expect(action.run()).rejects.toThrow('Owner or marker changed');
+    }
+    await expect(f.nav.open('Software.md')).rejects.toThrow('unique owning note');
+    expect(f.host.open).toHaveBeenCalledOnce();
+    expect(f.write).not.toHaveBeenCalled();
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it('pairs competing notes with their own folders, never remembers a choice', async () => {
+    const f = await fixture();
+    f.notes.set('Alpha/Alpha.md', note(other));
+    await f.mark('Alpha', other);
+    const moved = await f.mark('Archive/Alpha');
+    f.host.locations.checked(f.root, uuid, moved, true);
+    await f.nav.open(child);
+    expect(f.host.open).not.toHaveBeenCalled();
+    const rows = f.compare.mock.calls[0]![2];
+    const pair = rows.find((row) => row.text.includes(moved));
+    expect(pair?.text).toContain(owner);
+    await pair?.actions[0]?.run();
+    await f.nav.open(child);
+    expect(f.host.open.mock.calls).toEqual([[moved]]);
+    expect(f.compare).toHaveBeenCalledTimes(2);
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it('asks first, then remembers a verified relative path across restarts, segregated by root', async () => {
+    const f = await fixture();
+    const moved = await f.mark('Archive/Alpha');
+    await f.nav.open(child);
+    expect(f.ask).toHaveBeenCalledOnce();
+    expect(f.scan).not.toHaveBeenCalled();
+    await f.ask.mock.calls[0]![1]();
+    expect(f.progress).toHaveBeenCalledOnce();
+    expect(f.dismiss).toHaveBeenCalledOnce();
+    expect(f.host.recover).not.toHaveBeenCalled();
+    f.host.locations = new FolderLocations(f.app);
+    expect(f.host.locations.known(path.join(f.root, 'Other'), uuid)).toEqual([]);
+    await new FolderNavigation(f.app, f.host).open(child);
+    expect(f.host.open.mock.calls).toEqual([[moved], [moved]]);
+    expect(f.scan).toHaveBeenCalledOnce();
+    expect(JSON.stringify([...f.store.values()])).not.toContain(JSON.stringify(f.root).slice(1, -1));
+    await rm(path.join(moved, `${uuid}.exnf`));
+    await f.nav.open(child);
+    expect(f.host.locations.known(f.root, uuid)).toEqual([]);
+    expect(f.ask).toHaveBeenCalledTimes(2);
+  });
+  it('works against a partial root and recognizes a returning folder without rebinding', async () => {
+    const f = await fixture();
+    const complete = await f.mark('Alpha');
+    const partial = path.join(f.root, 'Partial');
+    const present = await f.mark('Partial/Beta', other);
+    f.notes.set('Beta.md', note(other));
+    const originalNotes = [...f.notes];
+    await f.nav.open(child);
+    f.settings.externalRootPath = partial;
+    f.settings.automaticFolderSearch = true;
+    await f.nav.open(child);
+    const [plan, actions] = f.host.recover.mock.calls[0]!;
+    expect(plan).toMatchObject({ activeMatches: [], errors: [], expectedState: { kind: 'missing' }, notePath: owner });
+    expect(actions.inherited).toBe(true);
+    expect(await readdir(partial)).toEqual(['Beta']);
+    f.host.active.mockReturnValue('Beta.md');
+    await f.nav.open('Beta.md');
+    const returned = await f.mark('Partial/Alpha');
+    f.host.active.mockReturnValue(child);
+    await f.nav.open(child);
+    expect(f.host.open.mock.calls).toEqual([[complete], [present], [returned]]);
+    expect(f.scan).toHaveBeenCalledOnce();
+    expect(f.host.repair).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+    expect([...f.notes]).toEqual(originalNotes);
+    expect(await readdir(returned)).toEqual([`${uuid}.exnf`]);
+  });
+  it('retains additional UUID evidence when the second owner opens its expected path', async () => {
+    const f = await fixture(owner);
+    const alpha = await f.mark('Alpha');
+    await f.mark('Alpha', other);
+    const beta = await f.mark('Beta', other);
+    await f.nav.open(owner);
+    f.notes.set('Beta.md', note(other));
+    f.host.active.mockReturnValue('Beta.md');
+    await f.nav.open('Beta.md');
+    expect(f.host.open.mock.calls).toEqual([[alpha]]);
+    expect(f.compare.mock.calls[0]?.[2].map((row) => row.text)).toEqual([beta, alpha]);
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+
+  it('refuses a recovery write after a new known match appears', async () => {
+    const f = await fixture(owner);
+    f.settings.automaticFolderSearch = true;
+    await f.nav.open(owner);
+    const actions = f.host.recover.mock.calls[0]![1];
+    await expect(actions.validate()).resolves.toBeUndefined();
+    const moved = await f.mark('Other/Alpha');
+    f.host.locations.checked(f.root, uuid, moved, true);
+    await expect(actions.validate()).rejects.toThrow('known marker locations changed');
+    expect(f.host.open).not.toHaveBeenCalled();
+    expect(await readdir(f.root)).toEqual(['Other']);
+  });
+
+  it('rechecks the marker after switching notes and opens only on request', async () => {
+    const f = await fixture();
+    const moved = await f.mark('Other/Alpha');
+    await f.nav.open(child);
+    f.host.active.mockReturnValue('Beta.md');
+    await f.ask.mock.calls[0]![1]();
+    expect(f.host.open).not.toHaveBeenCalled();
+    await f.offer.mock.calls[0]![1].run();
+    expect(f.host.open.mock.calls).toEqual([[moved]]);
+    expect(f.host.recover).not.toHaveBeenCalled();
+  });
+
+  it('scopes remembered folders to the vault path on older desktop versions', async () => {
+    const f = await fixture(owner);
+    const moved = await f.mark('Archive/Alpha');
+    function legacy(vault: string): App {
+      return { vault: { adapter: { getBasePath: () => path.join(f.root, vault, 'Vault') } } } as unknown as App;
+    }
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) });
+    try {
+      new FolderLocations(legacy('first')).checked(f.root, uuid, moved, true);
+      expect(new FolderLocations(legacy('first')).known(f.root, uuid)).toEqual([moved]);
+      expect(new FolderLocations(legacy('second')).known(f.root, uuid)).toEqual([]);
+      expect([...storage.values()]).toEqual([JSON.stringify({ [uuid]: [path.join('Archive', 'Alpha')] })]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('opens one folder even if the cached spelling differs only in case', async () => {
+    const f = await fixture(owner);
+    const folder = await f.mark('Alpha');
+    f.host.locations.checked(f.root, uuid, path.join(f.root, 'ALPHA'), true);
+    await f.nav.open(owner);
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    expect(f.compare).not.toHaveBeenCalled();
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it('retains known duplicate locations without choosing one even at the expected path', async () => {
+    const f = await fixture(owner);
+    const folder = await f.mark('Alpha');
+    const backup = await f.mark('Backup/Alpha');
+    f.host.locations.observed(await scanExternalRoot(f.root));
+    f.host.locations = new FolderLocations(f.app);
+    await f.nav.open(owner);
+    const rows = f.compare.mock.calls[0]![2];
+    expect(f.host.open).not.toHaveBeenCalled();
+    for (const row of rows) {
+      await row.actions[0]?.run();
+    }
+    expect(f.host.open.mock.calls).toEqual([[folder], [backup]]);
+    await f.nav.open(owner);
+    expect(f.compare).toHaveBeenCalledTimes(2);
+    expect(f.scan).toHaveBeenCalledOnce();
+    expect(f.write).not.toHaveBeenCalled();
+  });
+  it.each(['Alpha', 'Archive/Alpha'])('warns on extra UUIDs at %s and preserves both markers', async (name) => {
+    const f = await fixture(owner);
+    f.settings.automaticFolderSearch = true;
+    const folder = await f.mark(name);
+    await f.mark(name, other);
+    await f.nav.open(owner);
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    expect(f.notify).toHaveBeenCalledWith(expect.stringContaining(other));
+    expect(await readdir(folder)).toEqual([`${uuid}.exnf`, `${other}.exnf`]);
+  });
+  it.each(['Alpha/Other.md', 'Beta.md'])('offers a delayed result after switching to %s, and rechecks the owner on click', async (next) => {
+    const f = await fixture();
+    await f.mark('Archive/Alpha');
+    await f.nav.open(child);
+    f.host.active.mockReturnValue(next);
+    await f.ask.mock.calls[0]![1]();
+    expect(f.host.open).not.toHaveBeenCalled();
+    expect(f.host.recover).not.toHaveBeenCalled();
+    f.notes.set(owner, note(other));
+    await expect(f.offer.mock.calls[0]![1].run()).rejects.toThrow('changed');
+    expect(f.host.open).not.toHaveBeenCalled();
+  });
+  it('cancels without caching or opening, keeps direct opens available and never queues', async () => {
+    const f = await fixture();
+    f.settings.automaticFolderSearch = true;
+    await f.mark('Archive/Alpha');
+    const result = await scanExternalRoot(f.root);
+    const pending = Promise.withResolvers<typeof result>();
+    f.scan.mockClear().mockReturnValueOnce(pending.promise);
+    const opening = f.nav.open(child);
+    await vi.waitFor(() => {
+      expect(f.progress).toHaveBeenCalledOnce();
+    });
+    f.host.scans.active?.cancel?.();
+    await f.nav.open(child);
+    expect(f.busy).toHaveBeenCalledOnce();
+    f.notes.set('Other.md', note(other));
+    f.host.active.mockReturnValue('Other.md');
+    const direct = await f.mark('Other', other);
+    await f.nav.open('Other.md');
+    pending.resolve(result);
+    await expect(opening).rejects.toMatchObject({ name: 'AbortError' });
+    expect(f.host.locations.known(f.root, uuid)).toEqual([]);
+    expect(f.host.open.mock.calls).toEqual([[direct]]);
+    expect(f.scan).toHaveBeenCalledOnce();
+    expect(f.dismiss).toHaveBeenCalledOnce();
+  });
+  it('offers only an explicit repair of the enclosing binding and validates it again', async () => {
+    const f = await fixture();
+    await mkdir(path.join(f.root, 'Alpha'));
+    await f.nav.open(child);
+    expect(f.host.repair).not.toHaveBeenCalled();
+    await f.ask.mock.calls[0]![2]?.();
+    expect(f.host.repair).toHaveBeenCalledWith(owner, path.join(f.root, 'Alpha'), expect.any(Function));
+    const validate = f.host.repair.mock.calls[0]![2];
+    f.notes.set(child, note(other));
+    await expect(validate()).rejects.toThrow('changed');
+    expect(f.write).not.toHaveBeenCalled();
+    expect(await readdir(path.join(f.root, 'Alpha'))).toEqual([]);
+  });
+  it('loads conservative defaults and accepts each explicit preference', () => {
+    expect(navigationSettings(null)).toEqual({ automaticFolderSearch: false, noteLayout: 'beside', showInheritedNotices: true });
+    const overrides = { automaticFolderSearch: true, noteLayout: 'inside' as const, showInheritedNotices: false };
+    expect(navigationSettings(overrides)).toEqual(overrides);
+  });
+});

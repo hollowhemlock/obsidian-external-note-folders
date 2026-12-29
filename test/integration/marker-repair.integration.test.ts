@@ -63,8 +63,11 @@ describe('missing-marker repair integration', () => {
       for (const command of ['setup-external-folder', 'open-external-folder']) {
         runSandboxCli(['command', `id=${pluginId}:${command}`]);
         if (command === 'open-external-folder') {
-          await waitForText('Create missing marker', '.modal');
-          evaluate(`Array.from(document.querySelectorAll('.modal button')).find(b=>b.textContent==='Create missing marker').click()`);
+          const review = `Review missing marker for ${note}`;
+          await waitForText(review, '.external-note-folders-search-prompt');
+          evaluate(
+            `Array.from(document.querySelectorAll('.external-note-folders-search-prompt button')).find(b=>b.textContent===${JSON.stringify(review)}).click()`
+          );
         }
         await waitForText('Intentional exclusions (4)', '.modal');
         const preview = evaluate(

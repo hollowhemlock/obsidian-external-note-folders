@@ -5,10 +5,15 @@ import {
   TFile
 } from 'obsidian';
 
+import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type { LeafRow } from '../core/leafQuery.ts';
 import type { VerifiedBindingChange } from '../core/verifiedBindingChange.ts';
 import type { AuditMutationState } from '../ui/auditSession.ts';
 import type { LeafReportView } from '../ui/leafReportView.ts';
+import type {
+  ExternalScanActivity,
+  ExternalScanCoordinator
+} from './ExternalScanCoordinator.ts';
 
 import { runAuditSteps } from '../auditScheduler.ts';
 import { buildAuditExportSummary } from '../core/auditExportSummary.ts';
@@ -36,12 +41,14 @@ export interface LeafReportTabOptions {
   createMissingMarker?: (notePath: string, folderPath: string, knownFolders: string[]) => Promise<void>;
   externalRoot: () => string;
   mutationState: () => AuditMutationState;
+  observed?: (snapshot: AuditSnapshot) => void;
   openTemplateSettings?: () => void;
   pending?: () => Promise<number>;
   pendingRepairs?: () => Promise<{ targetPath: string }[]>;
   repair?: (folder: string, direction: 'external' | 'note') => Promise<void>;
   resume?: () => Promise<void>;
   scanPatterns?: () => string[];
+  scans: ExternalScanCoordinator;
   templatePatterns?: () => string[];
 }
 
@@ -171,21 +178,42 @@ export class LeafReportTab extends ItemView {
     this.session = new AuditSession({
       actionStatus: (message, busy): void => this.report?.status(message, busy, 'action'),
       analyze: async (snapshot, signal): Promise<import('../core/leafQuery.ts').LeafReportModel> => runAuditSteps(buildLeafReportSteps(snapshot), { signal }),
+      busyScan: (notify): ExternalScanActivity | undefined => {
+        const scans = this.options.scans;
+        if (notify) {
+          scans.reportBusy();
+        }
+        return scans.active;
+      },
       configuration: (): { ignorePatterns: string[]; templatePatterns: string[] } => ({
         ignorePatterns: [...(this.options.scanPatterns?.() ?? [])],
         templatePatterns: [...(this.options.templatePatterns?.() ?? [])]
       }),
       mutationState: this.options.mutationState,
+      observed: (snapshot): void => this.options.observed?.(snapshot),
       scan: async (control): Promise<import('../core/auditTypes.ts').AuditSnapshot> => {
         const adapter = this.app.vault.adapter as { getBasePath?: () => string };
         const vaultRoot = adapter.getBasePath?.();
         const externalRoot = this.options.externalRoot();
         assertAuditRoots(vaultRoot, externalRoot);
-        return scanAdoptionAudit(vaultRoot, externalRoot, {
+        const options = {
           ...control,
           ignorePatterns: [...(this.options.scanPatterns?.() ?? [])],
           templateExcludePatterns: [...(this.options.templatePatterns?.() ?? [])]
-        });
+        };
+        return this.options.scans.run(
+          control.statusScanMode === 'unfiltered' ? 'Unfiltered external folder status' : 'External folder status',
+          async (scan) =>
+            scanAdoptionAudit(vaultRoot, externalRoot, {
+              ...options,
+              onProgress: (counts): void => {
+                scan.onProgress(counts);
+                control.onProgress?.(counts);
+              },
+              signal: scan.signal
+            }),
+          { cancellable: true, ...(control.signal ? { signal: control.signal } : {}) }
+        );
       },
       scanContext: (): import('../ui/scanFailure.ts').ScanContext => ({
         externalRoot: this.options.externalRoot(),

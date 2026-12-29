@@ -90,11 +90,14 @@ describe('adoption dialog state', () => {
     expect(state.acknowledged).toBe(false);
     await vi.advanceTimersByTimeAsync(400);
     expect(state.canConfirm).toBe(false);
-    check.mockRejectedValueOnce(new Error('Temporary failure'));
+    const failure = new Error('Temporary failure');
+    check.mockRejectedValueOnce(failure);
     state.retry();
     await vi.advanceTimersByTimeAsync(400);
     expect(state.phase).toBe('error');
+    expect(state.failure).toBe(failure);
     state.retry();
+    expect(state.failure).toBeUndefined();
     await vi.advanceTimersByTimeAsync(400);
     expect(state.phase).toBe('ready');
     state.stop();

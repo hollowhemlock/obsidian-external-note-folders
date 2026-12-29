@@ -53,7 +53,7 @@ Maintenance guidance lives in [Testing Strategy](README.md).
 | --- | --- | --- |
 | V0 | No active file | Active-note commands stop |
 | V1 | Active file is not Markdown | Active-note commands stop |
-| V2 | Markdown note has no `exnf` | Assign/adoption candidate; open stops |
+| V2 | Markdown note has no `exnf` | Check enclosing identities, then exact path |
 | V3 | Markdown note has valid canonical `exnf` | Bound identity candidate |
 | V4 | Markdown note has malformed `exnf` | Integrity error |
 | V5 | Markdown note has non-string `exnf` | Integrity error |
@@ -62,7 +62,7 @@ Maintenance guidance lives in [Testing Strategy](README.md).
 | V8 | More than two notes share the same `exnf` | Duplicate vault identity scale case |
 | V9 | Plain note path derives target, such as `A/B.md -> A/B` | Derivation baseline |
 | V10 | Folder note derives parent, such as `A/A.md -> A` | Folder-note baseline |
-| V11 | Two unassigned notes derive the same target | Adoption duplicate target blocker |
+| V11 | Two unassigned notes derive the same target | Require distinct paths before any new binding |
 | V12 | Two assigned notes derive the same target | Verify/drift derived collision |
 | V13 | Note path case/Unicode variant collides on platform identity | Path policy |
 | V14 | Note has valid `exnf` but expected folder is ignored | Ignored/unchecked |
@@ -205,7 +205,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 
 | Combination | Expected behavior |
 | --- | --- |
-| V3 | Delegate to `Open external folder`; do not change identity |
+| V3 | Delegate to Open or preview a missing marker. Preserve identity. |
+| V11 | Block setup and assignment. Offer shortcuts to both notes. |
 | V2 + T0 | Journal first, create target exclusively, write empty marker, write frontmatter, complete journal, then open |
 | V2 + T2/T3 | Apply targeted ancestor/subtree checks, require confirmation, then journal/adopt/open |
 | V2 + T28 | Block until the deeper exact candidate is handled |
@@ -223,21 +224,27 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | Combination | Expected behavior |
 | --- | --- |
 | V0 or V1 | Stop |
-| V2 | Notice: run `Set up external folder`; no scan |
+| V2 + enclosing V3 | Verify and open the owner folder in either layout. Always explain a competing child directory. |
+| V2 + no owner | Open a matching unmarked directory. An identified directory requires a choice of folder or verified owner. No search or binding. |
+| V2 + V12 | Compare notes and their UUID locations. A choice applies once. Block repairs. |
+| V3 + V15 | Recheck device-local hints. Ask before searching unless automatic search is enabled. |
+| Any broad scan active | Keep local navigation available. Report busy and require manual retry for another scan. |
+| Cancel or unload | Drain pending reads. Discard the cancelled result. |
+| Starting note changed | Offer Open or Review. Revalidate the original context and marker on click. |
 | V4/V5/V6 | Block invalid identity |
 | V3 + T4 | Fast-open expected; no fallback scan |
 | V3 + T11 | Open the matching expected folder and show a nonblocking additional-marker warning |
 | V3 + T5 matching legacy | Open the expected folder and retain migration evidence |
 | V3 + T0 + R0 | Recovery modal offers create expected |
-| V3 + T0 + R2 single off-path active UUID | Open actual folder; show drift modal |
-| V3 + T0 + R3 duplicate active UUID | No auto-open; modal blocks ambiguity |
+| V3 + T0 + R2 single off-path active UUID | Open verified folder when still on the starting note |
+| V3 + T0 + R3 duplicate active UUID | Require explicit inspection of each copy, including after restart |
 | V3 + T2/T3 + R0 | Modal offers write marker/adopt expected |
-| V3 + T2/T3 + R2 | Opens actual off-path; reports expected occupied |
-| V3 + T8/T9/T10/T13 + R0 | Block expected path; modal shows issue |
+| V3 + T2/T3 + R2 | Open the verified off-path UUID location |
+| V3 + T8/T9/T10/T13 + R0 | Block expected path and explain the issue |
 | V3 + T14 | Treat the canonical marker as healthy without reading its contents |
 | V3 + T17 | Modal says expected ignored; no create/adopt |
 | V3 + T18/T19/T22 | Fail closed |
-| V3 + R12/R13 active UUID inside ignored subtree | Ignored marker invisible; behaves as no match |
+| V3 + R12/R13 active UUID inside ignored subtree | Search skips ignored areas. Keep separately verified known locations. |
 | V3 + R15/R16/R17/R18 | Modal lists exact-name candidates with marker status |
 | V3 + candidate malformed | Display malformed candidate; no adoption |
 | Confirm adoption + marker appears before confirm | Revalidation blocks |

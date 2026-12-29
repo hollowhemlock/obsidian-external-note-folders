@@ -36,6 +36,7 @@ import type {
   SetupJournal
 } from './storage/setupExecutor.ts';
 
+import { NavigationUi } from './obsidian/NavigationUi.ts';
 import { Plugin } from './Plugin.ts';
 import { DEFAULT_SETTINGS } from './PluginSettings.ts';
 import { openExternalFolderInFileManager } from './storage/boundExternalFolder.ts';
@@ -69,6 +70,7 @@ interface SetupCommands {
   getActiveMarkdownFile: () => null | TFile;
   mutationSequence: number;
   openRecoveryModal: (plan: OpenExternalFolderRecoveryPlan, opened: null | string) => void;
+  runAssignUuidCommand: () => Promise<void>;
   runMutatingCommand: (action: string, operation: () => Promise<unknown>) => Promise<void>;
   runOpenExternalFolderCommand: () => Promise<void>;
   runReconcileExecuteCommand: (plan: ReconcilePlan) => Promise<void>;
@@ -108,6 +110,28 @@ describe('setup command safety', () => {
     expect(read).not.toHaveBeenCalled();
     expect(fixture.writeNote).not.toHaveBeenCalled();
     expect(await readdir(fixture.targetPath)).toEqual([]);
+  });
+
+  it('blocks both unbound layouts before assignment or setup and offers either note', async () => {
+    const fixture = await createFixture();
+    const other = new TFile();
+    other.path = 'Alpha/Alpha.md';
+    fixture.plugin.app.vault.getMarkdownFiles = (): TFile[] => [fixture.file, other];
+    vi.spyOn(fixture.commands, 'getActiveMarkdownFile').mockReturnValue(fixture.file);
+    const compare = vi.spyOn(NavigationUi.prototype, 'compare').mockImplementation(() => undefined);
+    try {
+      const read = vi.spyOn(fixture.plugin.app.vault.adapter, 'read');
+      await fixture.commands.runAssignUuidCommand();
+      expect(read).not.toHaveBeenCalled();
+      await fixture.commands.runSetupExternalFolderCommand();
+      expect(compare).toHaveBeenCalledTimes(2);
+      expect(compare.mock.calls[0]?.[2].map((row) => row.text)).toEqual(['Alpha.md', 'Alpha/Alpha.md']);
+      expect(fixture.writeNote).not.toHaveBeenCalled();
+      expect(await readdir(fixture.targetPath)).toEqual([]);
+      expect(scanExternalRoot).not.toHaveBeenCalled();
+    } finally {
+      compare.mockRestore();
+    }
   });
 
   it('rejects a stale plan without advancing mutation sequence or writing', async () => {
@@ -198,9 +222,13 @@ describe('setup command safety', () => {
     const fixture = await createFixture();
     fixture.plugin.app.vault.adapter.read = async (): Promise<string> => `---\nexnf: ${UUID}\n---\n`;
     vi.spyOn(fixture.commands, 'getActiveMarkdownFile').mockReturnValue(fixture.file);
+    fixture.plugin.settings.automaticFolderSearch = true;
+    const progress = vi.spyOn(NavigationUi.prototype, 'progress').mockReturnValueOnce(() => undefined);
     const modal = vi.spyOn(fixture.commands, 'openRecoveryModal').mockImplementation(() => undefined);
     await fixture.commands.runOpenExternalFolderCommand();
-    expect(modal).toHaveBeenCalledWith(expect.objectContaining({ notePath: fixture.file.path, uuid: UUID }), null);
+    expect(modal).toHaveBeenCalledWith(expect.objectContaining({ notePath: fixture.file.path, uuid: UUID }), expect.objectContaining({ inherited: false }));
+    expect(progress).toHaveBeenCalledOnce();
+    progress.mockRestore();
     expect(fixture.writeNote).not.toHaveBeenCalled();
   });
   it('blocks overlapping bulk adoption writes and reconcile moves behind a pending repair', async () => {

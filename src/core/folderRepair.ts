@@ -1,7 +1,8 @@
 import type { AuditSnapshot } from './auditTypes.ts';
 import type {
   AdoptionNoteChoice,
-  GroupAdoptionPlan
+  GroupAdoptionPlan,
+  NoteLayout
 } from './groupAdoption.ts';
 
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
@@ -10,6 +11,7 @@ import {
   pathsOverlap
 } from './groupAdoption.ts';
 import { buildLeafReport } from './leafReport.ts';
+import { assertDistinctBindingPaths } from './notePathConflict.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -23,6 +25,7 @@ export function buildExternalRepair(
   ignorePatterns: string[] = []
 ): ReturnType<typeof buildSelectedReconcilePlan> {
   const binding = repairBinding(scan, folder);
+  assertDistinctBindingPaths(binding.note, binding.note, scan.notes.map((note) => note.relativePath), scan.externalRoot);
   const target = deriveExternalFolderPath(binding.note, scan.externalRoot);
   const matcher = buildExternalRootIgnoreMatcher(scan.externalRoot, ignorePatterns);
   if (matcher.errors.length || matcher.ignoresAbsoluteDirectoryPath(folder) || matcher.ignoresAbsoluteDirectoryPath(target)) {
@@ -46,7 +49,7 @@ export function buildExternalRepair(
       // Unsupported note paths cannot reserve a derived external destination.
       continue;
     }
-    if (normalizePathForIdentity(expected) === normalizePathForIdentity(target) || (note.hasExnf && pathsOverlap(expected, target))) {
+    if (note.hasExnf && pathsOverlap(expected, target)) {
       throw new Error('Another note reserves the destination branch.');
     }
   }
@@ -57,7 +60,14 @@ export function buildExternalRepair(
   }
   return { ...plan, markdownReport: `Move ${row.sourcePath} to ${row.targetPath}`, rows: [row], summaryText: 'Move one external folder' };
 }
-export function buildNoteRepair(scan: AuditSnapshot, folder: string, note: AdoptionNoteChoice, sequence: number, ignorePatterns: string[]): GroupAdoptionPlan {
+export function buildNoteRepair(
+  scan: AuditSnapshot,
+  folder: string,
+  note: AdoptionNoteChoice,
+  sequence: number,
+  ignorePatterns: string[],
+  layout: NoteLayout = 'beside'
+): GroupAdoptionPlan {
   const binding = repairBinding(scan, folder);
   if (binding.note !== note.path) {
     throw new Error('Binding changed.');
@@ -69,6 +79,7 @@ export function buildNoteRepair(scan: AuditSnapshot, folder: string, note: Adopt
   const plan = buildGroupAdoptionPlan({
     folderPath: folder,
     ignorePatterns,
+    layout,
     move: true,
     mutationSequence: sequence,
     note,

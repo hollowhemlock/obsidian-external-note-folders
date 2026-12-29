@@ -13,14 +13,14 @@ export type InitialOpenExternalFolderAction =
   | { additionalMarkerUuids: string[]; folderPath: string; kind: 'open-expected'; uuid: string }
   | { expectedState: Exclude<ExpectedExternalFolderState, { kind: 'bound-with-additional-markers' | 'bound' }>; kind: 'run-recovery'; uuid: string }
   | { kind: 'block-invalid-identity'; message: string }
-  | { kind: 'notice-missing-identity' };
+  | { kind: 'resolve-enclosing-or-unbound' };
 
 export function chooseInitialOpenExternalFolderAction(input: {
   expectedState: ExpectedExternalFolderState | null;
   identity: ExnfFrontmatterValue;
 }): InitialOpenExternalFolderAction {
   if (input.identity.kind === 'missing') {
-    return { kind: 'notice-missing-identity' };
+    return { kind: 'resolve-enclosing-or-unbound' };
   }
 
   if (input.identity.kind === 'invalid') {

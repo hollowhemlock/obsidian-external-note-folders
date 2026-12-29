@@ -11,6 +11,7 @@ const DEBOUNCE_MS = 400;
 /** Owns preview lifetime independently of the modal and Obsidian. */
 export class AdoptionDialogState {
   public acknowledged = false;
+  public failure: unknown;
   public input = '';
   public message = '';
   public mode: AdoptionMode = 'create';
@@ -99,6 +100,7 @@ export class AdoptionDialogState {
 
   private invalidate(): void {
     this.generation++;
+    this.failure = undefined;
     clearTimeout(this.timer);
     this.abort?.abort();
     this.acknowledged = false;
@@ -145,6 +147,7 @@ export class AdoptionDialogState {
             return;
           }
           this.phase = 'error';
+          this.failure = error;
           this.message = error instanceof Error ? error.message : String(error);
         }
         this.changed();
