@@ -41,7 +41,7 @@ export interface LeafReportTabOptions {
   createMissingMarker?: (notePath: string, folderPath: string, knownFolders: string[]) => Promise<void>;
   externalRoot: () => string;
   mutationState: () => AuditMutationState;
-  observed?: (snapshot: AuditSnapshot) => void;
+  observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
   openTemplateSettings?: () => void;
   pending?: () => Promise<number>;
   pendingRepairs?: () => Promise<{ targetPath: string }[]>;
@@ -190,7 +190,7 @@ export class LeafReportTab extends ItemView {
         templatePatterns: [...(this.options.templatePatterns?.() ?? [])]
       }),
       mutationState: this.options.mutationState,
-      observed: (snapshot): void => this.options.observed?.(snapshot),
+      observed: (snapshot): Promise<void> | void => this.options.observed?.(snapshot),
       scan: async (control): Promise<import('../core/auditTypes.ts').AuditSnapshot> => {
         const adapter = this.app.vault.adapter as { getBasePath?: () => string };
         const vaultRoot = adapter.getBasePath?.();

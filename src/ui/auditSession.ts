@@ -25,7 +25,7 @@ export interface AuditSessionHost {
   busyScan?: (notify: boolean) => { message: string; settled: Promise<void> } | undefined;
   configuration?: () => { ignorePatterns: string[]; templatePatterns: string[] };
   mutationState: () => AuditMutationState;
-  observed?: (snapshot: AuditSnapshot) => void;
+  observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
   scan: (options: AuditScanOptions) => Promise<AuditSnapshot>;
   scanContext?: () => ScanContext;
   scanFailure?: (failure: null | ScanFailure) => void;
@@ -180,7 +180,7 @@ export class AuditSession {
       this.mutationRevision = after.sequence;
       this.completed.clear();
       this.setFailure(null);
-      this.host.observed?.(snapshot);
+      await this.host.observed?.(snapshot);
       this.host.status(
         scanProblemSummary(snapshot.issues)
           ? 'Scan complete with warnings. See Scan details for scan problems.'

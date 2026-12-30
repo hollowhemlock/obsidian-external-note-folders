@@ -74,6 +74,7 @@ export function buildOpenExternalFolderRecoveryPlan(input: {
   expectedState: RecoverableExpectedExternalFolderState;
   externalScan: ExternalScanResult;
   notePath: string;
+  uncheckedLocations?: readonly string[];
   uuid: string;
   vaultScan: VaultScanResult;
 }): OpenExternalFolderRecoveryPlan {
@@ -81,6 +82,7 @@ export function buildOpenExternalFolderRecoveryPlan(input: {
     .map((issue) => `External root access error at ${issue.location}: ${issue.message}`)
     .concat(input.externalScan.ignoreErrors
       .map((issue) => `Invalid external root ignore pattern ${issue.pattern}: ${issue.message}`))
+    .concat(input.uncheckedLocations ?? [])
     .sort();
   const expectedFolderPath = input.expectedState.folderPath;
   const ignoreMatcher = buildExternalRootIgnoreMatcher(input.externalScan.rootPath, input.externalScan.ignorePatterns);
@@ -218,7 +220,7 @@ function buildDestinationCheck(input: Parameters<typeof buildOpenExternalFolderR
     errors.push(`UUID is already owned by ${otherOwner}.`);
   }
   const reserved = buildExistingIdentifiedNoteTargets(vaultScan, externalScan.rootPath, notePath);
-  const reservation = findIdentifiedNoteConflict(reserved, normalizePathForIdentity(input.expectedState.folderPath));
+  const reservation = findIdentifiedNoteConflict(reserved, normalizePathForIdentity(input.expectedState.folderPath), notePath);
   if (reservation) {
     errors.push(reservation.message);
   }

@@ -89,7 +89,8 @@ export function buildSetupPlan(input: {
   }
   const reservation = findIdentifiedNoteConflict(
     buildExistingIdentifiedNoteTargets(input.vaultScan, inspection.externalRootPath),
-    normalizePathForIdentity(inspection.targetPath)
+    normalizePathForIdentity(inspection.targetPath),
+    input.notePath
   );
   if (reservation) {
     errors.push(reservation.message);

@@ -32,6 +32,7 @@ import {
   stringify
 } from 'yaml';
 
+import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type { GroupAdoptionPlan } from '../core/groupAdoption.ts';
 
 import { buildNoteRepair } from '../core/folderRepair.ts';
@@ -44,12 +45,23 @@ import {
   readGroupJournal,
   saveGroupJournal
 } from '../storage/groupAdoptionJournal.ts';
+import { findKnownMarkerConflicts } from '../storage/markerRepairInspection.ts';
 import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
 import { GroupAdoptionController } from './GroupAdoptionController.ts';
 import { checkSetupAdoption } from './setupAdoption.ts';
 
+const confirmMove = vi.hoisted(() => ({ disabled: false, onclick: undefined as (() => void) | undefined }));
 vi.mock('obsidian', async (importOriginal) => ({
   ...await importOriginal<typeof import('obsidian')>(),
+  Modal: class {
+    public contentEl = {
+      createEl: (_tag: string, options?: { text: string }): unknown => options?.text === 'Confirm move' ? confirmMove : { setText: vi.fn() },
+      querySelectorAll: (): never[] => []
+    };
+
+    public open = vi.fn();
+    public titleEl = { setText: vi.fn() };
+  },
   parseYaml: (text: string): unknown => parse(text)
 }));
 
@@ -222,6 +234,33 @@ describe('folder adoption controller recovery', () => {
     expect((await readdir(f.folder)).filter((name) => name.endsWith('.exnf'))).toEqual([`${preview.plan.uuid}.exnf`]);
   });
 
+  it('rechecks remembered markers after Status closes at preview, confirmation and resume without a root scan', async () => {
+    const f = await fixture();
+    await promisify(execFile)('git', ['init', f.folder]);
+    const ignored = path.join(f.folder, 'build');
+    await mkdir(ignored);
+    await writeFile(path.join(f.folder, '.gitignore'), 'build/\n');
+    const marker = path.join(ignored, '11111111-1111-4111-8111-111111111111.exnf');
+    await writeFile(marker, '');
+    f.assertNoKnownConflict.mockImplementation(async (root, target, uuid) => {
+      if ((await findKnownMarkerConflicts(root, target, uuid ?? '', [ignored])).length) {
+        throw new Error('Known marker conflict');
+      }
+    });
+    const signal = new AbortController().signal;
+    await expect(f.controller.preview(f.folder, null, false, signal)).rejects.toThrow('Known marker conflict');
+    await rm(marker);
+    const { plan } = await f.controller.preview(f.folder, null, false, signal);
+    await writeFile(marker, '');
+    await expect(f.controller.execute(plan, null)).rejects.toThrow('Known marker conflict');
+    expect(f.assertNoKnownConflict).toHaveBeenLastCalledWith(plan.externalRoot, f.folder, plan.uuid);
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), plan, null);
+    await expect(f.controller.resume(file)).rejects.toThrow('Known marker conflict');
+    expect(f.observed).not.toHaveBeenCalled();
+    expect(await readdir(f.folder)).not.toContain(`${plan.uuid}.exnf`);
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
   it('rechecks known conflicting markers beneath newly excluded directories on resume', async () => {
     const f = await fixture();
     await promisify(execFile)('git', ['init', f.folder]);
@@ -377,6 +416,59 @@ describe('folder adoption controller recovery', () => {
     expect(await f.controller.pending()).toContain(result.journal);
     expect(existsSync(f.absolute('Group/Group.md'))).toBe(false);
     expect(await readFile(f.absolute('Group.md'), 'utf8')).toBe('Other');
+  });
+
+  it('publishes duplicate marker sightings even when a repair or adoption preview is rejected', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    await f.addNote('Old.md', `---\nexnf: ${uuid}\n---\n`);
+    const copy = path.join(path.dirname(f.folder), 'Copy');
+    await mkdir(copy);
+    for (const folder of [f.folder, copy]) {
+      await writeFile(path.join(folder, `${uuid}.exnf`), '');
+    }
+    await expect(f.controller.repair(f.folder, 'external')).rejects.toThrow('unique');
+    await expect(f.controller.preview(f.folder, 'Old.md', true, new AbortController().signal)).rejects.toThrow('Conflicting marker');
+    expect(f.observed).toHaveBeenCalledTimes(2);
+    for (const [snapshot] of f.observed.mock.calls) {
+      expect(snapshot.external.duplicatePaths.get(uuid)?.sort()).toEqual([f.folder, copy].sort());
+    }
+    const abort = new AbortController();
+    abort.abort();
+    await expect(f.controller.preview(f.folder, 'Old.md', true, abort.signal)).rejects.toThrow();
+    expect(f.observed).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes status once, after the confirmed external move releases the scan and mutation slots', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    await f.addNote('Old.md', `---\nexnf: ${uuid}\n---\n`);
+    await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    await f.controller.repair(f.folder, 'external');
+    expect(f.refresh).not.toHaveBeenCalled();
+    confirmMove.onclick?.();
+    await vi.waitFor(() => {
+      expect(f.refresh).toHaveBeenCalledExactlyOnceWith(false, false);
+    });
+    expect(await readFile(path.join(path.dirname(f.folder), 'Old', `${uuid}.exnf`), 'utf8')).toBe('Original');
+    expect(existsSync(f.folder)).toBe(false);
+  });
+
+  it.each(['Alpha.md', 'Alpha/Research/Child.md'])('never assigns a moving source across a reservation by %s', async (owner) => {
+    const f = await fixture();
+    const source = 'Alpha/Research.md';
+    await f.addNote(source, 'Body');
+    const signal = new AbortController().signal;
+    const preview = await f.controller.preview(f.folder, source, true, signal);
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), preview.plan, preview.content);
+    await f.addNote(owner, '---\nexnf: 11111111-1111-4111-8111-111111111111\n---\n');
+    await expect(f.controller.preview(f.folder, source, true, signal)).rejects.toThrow(owner);
+    await expect(f.controller.execute(preview.plan, preview.content)).rejects.toThrow(owner);
+    await expect(f.controller.resume(file)).rejects.toThrow(owner);
+    expect(await readdir(f.folder)).toEqual([]);
+    expect(f.processFrontMatter).not.toHaveBeenCalled();
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(await readFile(f.absolute(source), 'utf8')).toBe('Body');
   });
 
   it('reserves broad checks through verification and permits targeted previews while busy', async () => {
@@ -701,12 +793,15 @@ function createFixture(root: string): {
   absolute: (relative: string) => string;
   addNote: (relative: string, content: string) => Promise<void>;
   app: App;
+  assertNoKnownConflict: ReturnType<typeof vi.fn<(root: string, target: string, uuid?: string) => Promise<void>>>;
   completed: ReturnType<typeof vi.fn<(change: import('../core/verifiedBindingChange.ts').VerifiedBindingChange) => void>>;
   controller: GroupAdoptionController;
   create: ReturnType<typeof vi.fn<(relative: string, content: string) => Promise<TFile>>>;
   folder: string;
+  observed: ReturnType<typeof vi.fn<(snapshot: AuditSnapshot) => void>>;
   prepare: (source: null | string) => Promise<{ file: string; plan: GroupAdoptionPlan }>;
   processFrontMatter: ReturnType<typeof vi.fn<(file: TFile, update: (metadata: Record<string, unknown>) => void) => Promise<void>>>;
+  refresh: ReturnType<typeof vi.fn<(mutating: boolean, scanning: boolean) => void>>;
   renameFile: ReturnType<typeof vi.fn<(file: TFile, destination: string) => Promise<void>>>;
   scans: ExternalScanCoordinator;
   templatePatterns: string[];
@@ -759,11 +854,27 @@ function createFixture(root: string): {
   } as unknown as App;
   const templatePatterns: string[] = [];
   const scans = new ExternalScanCoordinator();
+  const assertNoKnownConflict = vi.fn<(root: string, target: string, uuid?: string) => Promise<void>>().mockResolvedValue(undefined);
+  const observed = vi.fn<(snapshot: AuditSnapshot) => void>();
+  const refresh = vi.fn<(mutating: boolean, scanning: boolean) => void>();
+  let mutating = false;
   const completed = vi.fn<(change: import('../core/verifiedBindingChange.ts').VerifiedBindingChange) => void>();
   const controller = new GroupAdoptionController(app, 'review', {
+    assertNoKnownConflict,
     changed: vi.fn<() => void>(),
     completed,
-    mutate: async (operation): Promise<void> => operation(),
+    mutate: async (operation): Promise<void> => {
+      mutating = true;
+      try {
+        await operation();
+      } finally {
+        mutating = false;
+      }
+    },
+    observed,
+    refresh: (): void => {
+      refresh(mutating, !!scans.active);
+    },
     scans,
     sequence: (): number => 0,
     settings: (): { externalRootIgnorePatterns: string[]; externalRootPath: string; templateExcludePatterns: string[] } => ({
@@ -777,7 +888,24 @@ function createFixture(root: string): {
     const file = await createGroupJournal(path.join(root, 'journals'), preview.plan, preview.content);
     return { file, plan: preview.plan };
   }
-  return { absolute, addNote, app, completed, controller, create, folder, prepare, processFrontMatter, renameFile, scans, templatePatterns, writeFrontmatter };
+  return {
+    absolute,
+    addNote,
+    app,
+    assertNoKnownConflict,
+    completed,
+    controller,
+    create,
+    folder,
+    observed,
+    prepare,
+    processFrontMatter,
+    refresh,
+    renameFile,
+    scans,
+    templatePatterns,
+    writeFrontmatter
+  };
 }
 
 function noteFile(relative: string): TFile {

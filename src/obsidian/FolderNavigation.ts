@@ -22,6 +22,7 @@ import {
 import {
   inspectExpectedExternalFolder,
   inspectNavigationFolder,
+  inspectRootMarkerUuids,
   navigationDirectoryId,
   navigationFolderExists,
   resolveExternalRootPath
@@ -47,7 +48,9 @@ interface Destination {
   warning?: string;
 }
 
-type FolderCheck = { folder: string; unchecked: string } | Destination;
+type FolderCheck = Destination | UncheckedFolder;
+
+type MarkerCheck = { unchecked: string } | null | string[];
 
 interface NavigationHost {
   active: () => string | undefined;
@@ -69,6 +72,11 @@ interface Request {
 
 interface Selection extends Request {
   owner: NavigationOwner;
+}
+
+interface UncheckedFolder {
+  folder: string;
+  unchecked: string;
 }
 
 const SLOW_CHECK_MS = 1200;
@@ -125,8 +133,8 @@ export class FolderNavigation {
         }
         if (matches.some((match) => !('unchecked' in match))) {
           detail = 'See the verified locations below.';
-        } else if (!matches.length) {
-          actions.push({ label: `Find folder for ${owner.notePath}`, run: async (): Promise<void> => this.follow(select) });
+        } else {
+          actions.push({ closeOnSelect: true, label: `Find folder for ${owner.notePath}`, run: async (): Promise<void> => this.follow(select) });
         }
       } catch (error: unknown) {
         detail = `Unchecked. ${String(error)}`;
@@ -160,18 +168,19 @@ export class FolderNavigation {
       message: String(error)
     }));
     this.live();
-    if ('message' in expected) {
-      const reason = 'markerPath' in expected ? `${expected.markerPath} · ${expected.message}` : expected.message;
-      await this.present(select, await this.matches(select, expected.folderPath, { unchecked: reason }));
+    if (expected.kind === 'unchecked') {
+      await this.present(select, await this.matches(select, expected.folderPath, { unchecked: expected.message }));
       return;
     }
     if (expected.kind === 'mismatched-marker') {
       this.remember(root, expected.folderPath, expected.markerUuid.split(', '));
     }
     const action = chooseInitialOpenExternalFolderAction({ expectedState: expected, identity: { kind: 'valid', uuid: owner.uuid } });
-    const matches = await this.matches(select, expected.folderPath, action.kind === 'open-expected' ? action.additionalMarkerUuids : null);
+    const extras = action.kind === 'open-expected' ? action.additionalMarkerUuids : null;
+    const markerCheck = 'message' in expected ? { unchecked: `${expected.markerPath} · ${expected.message}` } : extras;
+    const matches = await this.matches(select, expected.folderPath, markerCheck);
     ready?.();
-    if (matches.length || action.kind !== 'run-recovery') {
+    if (matches.some((match) => !('unchecked' in match)) || action.kind !== 'run-recovery') {
       await this.present(select, matches);
       return;
     }
@@ -183,24 +192,20 @@ export class FolderNavigation {
       await search();
       return;
     }
-    const repair = expected.kind === 'unmarked' && select.owners.length === 1
+    const repair = !matches.length && expected.kind === 'unmarked' && select.owners.length === 1
       ? async (): Promise<void> => {
         await this.validate(select);
         await this.host.repair(owner.notePath, expected.folderPath, async () => this.validate(select));
       }
       : undefined;
     this.review(select, `Search for the external folder for ${select.source}?`, () => {
-      this.host.ui.ask({ ...owner, expectedState: action.expectedState, externalRootPath: root }, search, repair);
+      this.host.ui.ask({ ...owner, expectedState: action.expectedState, externalRootPath: root, unchecked: uncheckedMessages(matches) }, search, repair);
     });
   }
 
   private async inspect(select: Selection, folder: string): Promise<void> {
     await this.validate(select);
-    const { uuids } = await inspectNavigationFolder(select.root, folder);
-    if (!uuids.includes(select.owner.uuid)) {
-      throw new Error('Marker changed. Run Open again.');
-    }
-    await this.launch(select, { extras: uuids.filter((id) => id !== select.owner.uuid), folder });
+    await this.launch(select, { extras: await this.verifyMarker(select, folder), folder });
   }
 
   private async launch(select: Selection, match: Destination): Promise<void> {
@@ -228,7 +233,20 @@ export class FolderNavigation {
     }
   }
 
-  private async matches(select: Selection, expected: string, knownExpected?: { unchecked: string } | null | string[]): Promise<FolderCheck[]> {
+  private async markerCheck(select: Selection, folder: string): Promise<MarkerCheck> {
+    const { owner: { uuid }, root } = select;
+    const uuids = root === folder ? await inspectRootMarkerUuids(root) : (await inspectNavigationFolder(root, folder)).uuids;
+    this.remember(root, folder, uuids);
+    if (!uuids.includes(uuid)) {
+      return null;
+    }
+    if (folder === root) {
+      return { unchecked: 'The external root contains this UUID and cannot be opened as a bound folder.' };
+    }
+    return uuids.filter((id) => id !== uuid);
+  }
+
+  private async matches(select: Selection, expected: string, knownExpected?: MarkerCheck): Promise<FolderCheck[]> {
     const { owner: { uuid }, root } = select;
     const folders = new Set([expected, ...this.host.locations.known(root, uuid)]);
     const matches: Destination[] = [];
@@ -236,13 +254,7 @@ export class FolderNavigation {
     for (const folder of folders.values()) {
       let extras = knownExpected;
       if (folder !== expected || extras === undefined) {
-        const result = await inspectNavigationFolder(root, folder).catch((error: unknown) => ({ unchecked: String(error) }));
-        if ('unchecked' in result) {
-          extras = result;
-        } else {
-          this.remember(root, folder, result.uuids);
-          extras = result.uuids.includes(uuid) ? result.uuids.filter((id) => id !== uuid) : null;
-        }
+        extras = await this.markerCheck(select, folder).catch((error: unknown) => ({ unchecked: String(error) }));
       }
       this.live();
       if (extras && 'unchecked' in extras) {
@@ -281,19 +293,17 @@ export class FolderNavigation {
     if (!match) {
       throw new Error('Folder unavailable on this device. Run Open again.');
     }
-    await this.validate(select);
-    const considered = new Set(matches.flatMap((item) => 'unchecked' in item ? [item.folder] : [item.folder, ...item.aliases ?? []]));
-    if (this.host.locations.known(select.root, select.owner.uuid).some((folder) => !considered.has(folder))) {
-      throw new Error('The known folder locations changed. Run Open again.');
-    }
     if (matches.length > 1) {
+      await this.validate(select);
+      this.verifyKnown(select, matches);
       this.review(select, `Several locations for ${select.source}`, () => {
         const incomplete = matches.some((item) => 'unchecked' in item);
+        const explanation = incomplete
+          ? `Some locations for ${select.owner.notePath} could not be checked. Only verified copies can be inspected.`
+          : `Several folders contain the identifier for ${select.owner.notePath}. Inspect any copy. No choice will be saved.`;
         this.host.ui.compare(
           incomplete ? 'Unchecked folder locations' : 'Duplicate folder identifier',
-          incomplete
-            ? `Some locations for ${select.owner.notePath} could not be checked. Only verified copies can be inspected.`
-            : `Several folders contain the identifier for ${select.owner.notePath}. Inspect any copy. No choice will be saved.`,
+          explanation + ('unchecked' in match ? '' : match.warning ?? ''),
           matches.map((item) =>
             'unchecked' in item
               ? { actions: [], text: `Unchecked: ${item.folder} · ${item.unchecked}` }
@@ -301,12 +311,16 @@ export class FolderNavigation {
           )
         );
       });
-    } else if ('unchecked' in match) {
+      return;
+    }
+    if ('unchecked' in match) {
       throw new Error(match.unchecked);
-    } else if (this.host.active() === select.source) {
-      await this.launch(select, match);
+    }
+    const verified = await this.verifyDestination(select, match);
+    if (this.host.active() === select.source) {
+      await this.launch(select, verified);
     } else {
-      const warning = match.extras.length ? ` Additional marker UUIDs: ${match.extras.join(', ')}` : '';
+      const warning = verified.extras.length ? ` Additional marker UUIDs: ${verified.extras.join(', ')}` : '';
       this.host.ui.offer(`Found ${match.folder}${warning}${match.warning ?? ''}`, {
         label: `Open ${path.basename(match.folder)}`,
         run: async (): Promise<void> => {
@@ -315,7 +329,7 @@ export class FolderNavigation {
           if (current.length !== 1 || current[0]?.folder !== match.folder || 'unchecked' in current[0]) {
             throw new Error('The matching locations changed. Run Open again.');
           }
-          await this.inspect(select, match.folder);
+          await this.launch(select, await this.verifyDestination(select, current[0]));
         }
       });
     }
@@ -370,14 +384,15 @@ export class FolderNavigation {
       throw new Error('Search root changed. Run Open again.');
     }
     this.host.locations.observed(scan);
+    const matches = await this.matches(select, expectedState.folderPath);
     const plan = buildOpenExternalFolderRecoveryPlan({
       ...owner,
       expectedState,
       externalScan: scan,
+      uncheckedLocations: matches.some((match) => !('unchecked' in match)) ? [] : uncheckedMessages(matches),
       vaultScan: scanVault(this.app, settings.templateExcludePatterns)
     });
-    if (!plan.errors.length && plan.activeMatches.length) {
-      const matches = await this.matches(select, expectedState.folderPath);
+    if (!plan.errors.length && matches.length) {
       if (plan.warnings.length) {
         for (const match of matches) {
           if (!('unchecked' in match)) {
@@ -394,6 +409,9 @@ export class FolderNavigation {
         inherited: source !== owner.notePath,
         inspect: async (folder) => this.inspect(select, folder),
         validate: async () => {
+          if (plan.errors.length) {
+            throw new Error(plan.errors.join(' '));
+          }
           await this.validate(select);
           const current = await inspectExpectedExternalFolder({ ...owner, externalRootPath: root, rejectNonFileMarkers: true });
           if (JSON.stringify(current) !== JSON.stringify(expectedState) || (await this.matches(select, expectedState.folderPath)).length) {
@@ -414,19 +432,22 @@ export class FolderNavigation {
       throw new Error(`Folder unavailable on this device: ${folder}`);
     }
     if (!uuids.length) {
-      await this.validate(request);
+      const recheck = async (): Promise<void> => {
+        await this.validate(request);
+        const current = await inspectNavigationFolder(root, folder);
+        if (!current.exists || current.uuids.length) {
+          throw new Error('Folder or marker changed. Run Open again.');
+        }
+        this.live();
+      };
+      await recheck();
       if (this.host.active() === source) {
         await this.host.open(folder);
       } else {
         this.host.ui.offer(`Found ${folder}`, {
           label: `Open ${path.basename(folder)}`,
           run: async (): Promise<void> => {
-            await this.validate(request);
-            const current = await inspectNavigationFolder(root, folder);
-            if (!current.exists || current.uuids.length) {
-              throw new Error('Folder or marker changed. Run Open again.');
-            }
-            this.live();
+            await recheck();
             await this.host.open(folder);
           }
         });
@@ -447,11 +468,12 @@ export class FolderNavigation {
     const openNote = this.host.ui.noteAction(owner);
     const recheck = async (): Promise<void> => {
       const freshOwners = await findMarkerOwners(this.app, uuid, this.host.settings().templateExcludePatterns);
+      await this.validate(request);
       const current = await inspectNavigationFolder(root, folder);
       if (freshOwners.length !== 1 || freshOwners[0] !== owner || current.uuids.length !== 1 || current.uuids[0] !== uuid) {
         throw new Error('Owner or marker changed. Run Open again.');
       }
-      await this.validate(request);
+      this.live();
     };
     const rows: NavigationRow[] = [
       {
@@ -485,4 +507,32 @@ export class FolderNavigation {
       throw new Error('The root, note or binding changed. Run Open again.');
     }
   }
+
+  private async verifyDestination(select: Selection, match: Destination): Promise<Destination> {
+    await this.validate(select);
+    // A slow check of another location can outlive the first marker.
+    const extras = await this.verifyMarker(select, match.folder);
+    this.verifyKnown(select, [match]);
+    return { ...match, extras };
+  }
+
+  private verifyKnown(select: Selection, matches: FolderCheck[]): void {
+    const considered = new Set(matches.flatMap((item) => 'unchecked' in item ? [item.folder] : [item.folder, ...item.aliases ?? []]));
+    if (this.host.locations.known(select.root, select.owner.uuid).some((folder) => !considered.has(folder))) {
+      throw new Error('The known folder locations changed. Run Open again.');
+    }
+  }
+
+  private async verifyMarker(select: Selection, folder: string): Promise<string[]> {
+    const extras = await this.markerCheck(select, folder);
+    this.live();
+    if (!Array.isArray(extras)) {
+      throw new Error('Marker changed. Run Open again.');
+    }
+    return extras;
+  }
+}
+
+function uncheckedMessages(matches: FolderCheck[]): string[] {
+  return matches.flatMap((match) => 'unchecked' in match ? [`Unchecked: ${match.folder} · ${match.unchecked}`] : []);
 }

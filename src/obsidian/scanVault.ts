@@ -5,6 +5,28 @@ import type { VaultScanResult } from '../core/verify.ts';
 import { getExnfFrontmatterValue } from '../core/frontmatter.ts';
 import { registerUuidBinding } from '../core/scanResult.ts';
 import { buildTemplateExclusionMatcher } from '../core/templateExclusions.ts';
+import { readMarkerRepairNote } from './markerRepairVault.ts';
+
+/** Read the eligible paths selected by the command. Cache misses cannot establish absence for a write. */
+export async function readVaultBindings(app: App, paths: readonly string[], signal?: AbortSignal): Promise<VaultScanResult> {
+  const bindings = new Map<string, string>();
+  const duplicatePaths = new Map<string, string[]>();
+  const invalidFrontmatter: VaultScanResult['invalidFrontmatter'] = [];
+  const batchSize = 8;
+  for (let offset = 0; offset < paths.length; offset += batchSize) {
+    signal?.throwIfAborted();
+    const notes = await Promise.all(paths.slice(offset, offset + batchSize).map(async (notePath) => readMarkerRepairNote(app, notePath)));
+    for (const { identity, notePath } of notes) {
+      if (identity.kind === 'valid') {
+        registerUuidBinding(bindings, duplicatePaths, identity.uuid, notePath);
+      } else if (identity.kind === 'invalid') {
+        invalidFrontmatter.push({ location: notePath, message: `${identity.reason}.` });
+      }
+    }
+  }
+  signal?.throwIfAborted();
+  return { bindings, duplicatePaths, invalidFrontmatter };
+}
 
 export function scanVault(app: App, templateExcludePatterns: readonly string[] = []): VaultScanResult {
   const templates = buildTemplateExclusionMatcher(templateExcludePatterns);

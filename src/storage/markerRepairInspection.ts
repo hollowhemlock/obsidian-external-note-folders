@@ -10,6 +10,7 @@ import type { SetupTargetInspection } from '../core/setupPlan.ts';
 import type { GitIgnoreRepository } from './gitStatusIgnore.ts';
 
 import { buildExternalRootIgnoreMatcher } from '../core/externalRootIgnore.ts';
+import { pathsOverlap } from '../core/groupAdoption.ts';
 import {
   classifyExnfMarkerFileName,
   parseLegacyExnfMarkerFile
@@ -21,6 +22,28 @@ import {
 import { resolveExternalRootPath } from './boundExternalFolder.ts';
 import { GitStatusIgnore } from './gitStatusIgnore.ts';
 import { inspectSetupTarget } from './setupTarget.ts';
+
+/** Recheck positive observations even if a filtered inspection omitted the folder. */
+export async function findKnownMarkerConflicts(
+  root: string,
+  target: string,
+  uuid: string,
+  folders: readonly string[],
+  signal?: AbortSignal
+): Promise<string[]> {
+  const conflicts: string[] = [];
+  for (const folder of [...new Set(folders)].sort()) {
+    signal?.throwIfAborted();
+    if (identity(folder) === identity(target)) {
+      continue;
+    }
+    const overlaps = identity(folder) === identity(root) || pathsOverlap(folder, target);
+    if (await knownMarkerMatches(root, folder, overlaps ? undefined : uuid)) {
+      conflicts.push(folder);
+    }
+  }
+  return conflicts;
+}
 
 export async function inspectMarkerRepair(
   context: MarkerRepairContext,
@@ -67,13 +90,7 @@ export async function inspectMarkerRepair(
         return null;
       }
     });
-    const knownMatches: string[] = [];
-    for (const folder of [...new Set(context.knownFolders)].sort()) {
-      signal?.throwIfAborted();
-      if (identity(folder) !== identity(context.targetPath) && await knownMarkerMatches(root, folder, context.uuid)) {
-        knownMatches.push(folder);
-      }
-    }
+    const knownMatches = await findKnownMarkerConflicts(root, context.targetPath, context.uuid, context.knownFolders, signal);
     await git.finish();
     return { inspection, knownMatches };
   } finally {
@@ -85,8 +102,10 @@ function isMissing(error: unknown): boolean {
   return !!error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT';
 }
 
-async function knownMarkerMatches(root: string, folder: string, uuid: string): Promise<boolean> {
-  assertPathIsWithinRoot(root, folder);
+async function knownMarkerMatches(root: string, folder: string, uuid: string | undefined): Promise<boolean> {
+  if (identity(folder) !== identity(root)) {
+    assertPathIsWithinRoot(root, folder);
+  }
   let current = root;
   try {
     for (const segment of path.relative(root, folder).split(path.sep)) {
@@ -98,6 +117,10 @@ async function knownMarkerMatches(root: string, folder: string, uuid: string): P
     }
     let matches = false;
     for (const entry of await readdir(folder, { withFileTypes: true })) {
+      if (uuid === undefined && entry.name.toLowerCase().endsWith('.exnf')) {
+        // Any marker evidence on an overlapping path blocks a nested binding.
+        return true;
+      }
       let marker;
       try {
         marker = classifyExnfMarkerFileName(entry.name);

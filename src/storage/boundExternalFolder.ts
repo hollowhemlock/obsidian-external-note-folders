@@ -184,12 +184,15 @@ export async function inspectNavigationFolder(root: string, absolutePath: string
   if (!await navigationFolderExists(root, absolutePath)) {
     return { exists: false, uuids: [] };
   }
-  const markers = await inspectFolderMarkers(absolutePath, { rejectNonFileMarkers: true });
-  const issue = markers.markerConflict ?? markers.malformedMarker;
-  if (issue) {
-    throw new Error(`Cannot verify external folder marker at ${issue.markerPath}: ${issue.message}`);
+  return { exists: true, uuids: await readNavigationMarkerUuids(absolutePath) };
+}
+
+/** Recheck root-level conflict evidence without admitting the root as a folder destination. */
+export async function inspectRootMarkerUuids(root: string): Promise<string[]> {
+  if (await resolveExternalRootPath(root) !== root) {
+    throw new Error('External root changed during inspection.');
   }
-  return { exists: true, uuids: markers.uuids };
+  return readNavigationMarkerUuids(root);
 }
 
 /** Compare only verified directories. Case variants can name one physical folder or two. */
@@ -493,6 +496,15 @@ function isPathAlreadyExistsError(error: unknown): boolean {
     && 'code' in error
     && error.code === 'EEXIST'
   );
+}
+
+async function readNavigationMarkerUuids(folder: string): Promise<string[]> {
+  const markers = await inspectFolderMarkers(folder, { rejectNonFileMarkers: true });
+  const issue = markers.markerConflict ?? markers.malformedMarker;
+  if (issue) {
+    throw new Error(`Cannot verify external folder marker at ${issue.markerPath}: ${issue.message}`);
+  }
+  return markers.uuids;
 }
 
 function throwExpectedInspectionError(

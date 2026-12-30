@@ -12,7 +12,8 @@ import {
 import { formatIgnoredDirectoryWarnings } from './externalRootIgnore.ts';
 import {
   buildExistingIdentifiedNoteTargets,
-  findIdentifiedNoteConflict
+  findIdentifiedNoteConflict,
+  logicalNoteIdentity
 } from './identifiedNoteTargets.ts';
 import {
   deriveExternalFolderPath,
@@ -369,7 +370,7 @@ function* buildAdoptionRowsSteps(
       continue;
     }
 
-    const identifiedNoteConflict = findIdentifiedNoteConflict(context.identifiedNoteTargets, noteCandidate.identity);
+    const identifiedNoteConflict = findIdentifiedNoteConflict(context.identifiedNoteTargets, noteCandidate.identity, noteCandidate.notePath);
     if (identifiedNoteConflict) {
       rows.push({
         externalFolder: noteCandidate.externalFolder,
@@ -716,9 +717,16 @@ function findExactMarkerConflict(markerIdentities: readonly MarkerIdentity[], ta
 
 function* findSuppressedCandidateIdentitySteps(noteCandidates: readonly NoteCandidate[]): Generator<void, Set<string>> {
   const candidateIdentities = new Set(noteCandidates.map((candidate) => candidate.identity));
+  const logicalToPhysical = new Map(noteCandidates.map((candidate) => [logicalNoteIdentity(candidate.notePath), candidate.identity]));
   const suppressedIdentities = new Set<string>();
-  for (const candidateIdentity of candidateIdentities) {
+  for (const [logical, candidateIdentity] of logicalToPhysical) {
     yield;
+    for (const ancestor of getAncestorOrSelfIdentities(logical).slice(1)) {
+      const physical = logicalToPhysical.get(normalizePathForIdentity(ancestor));
+      if (physical) {
+        suppressedIdentities.add(physical);
+      }
+    }
     for (const ancestorIdentity of getAncestorOrSelfIdentities(candidateIdentity).slice(1)) {
       const normalizedAncestorIdentity = normalizePathForIdentity(ancestorIdentity);
       if (candidateIdentities.has(normalizedAncestorIdentity)) {

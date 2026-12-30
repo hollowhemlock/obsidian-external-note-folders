@@ -42,7 +42,7 @@ export interface MarkerRepairHost {
   assertNoPending: (folder: string, except?: string) => Promise<void>;
   changed: (folder: string, note: null | string) => void;
   journalRoot: () => string;
-  knownFolders: (uuid: string) => string[];
+  knownFolders: (uuid: string, root: string, target: string) => string[];
   mutate: (operation: () => Promise<void>) => Promise<void>;
   openFolder: (folder: string) => Promise<void>;
   refresh: () => Promise<void>;
@@ -202,7 +202,7 @@ export class MarkerRepairController {
     return {
       externalRootPath,
       ignorePatterns: [...settings.externalRootIgnorePatterns],
-      knownFolders: [...new Set([...knownFolders, ...this.host.knownFolders(uuid)])].sort(),
+      knownFolders: [...new Set([...knownFolders, ...this.host.knownFolders(uuid, externalRootPath, targetPath)])].sort(),
       notePath,
       targetPath,
       templatePatterns: [...(settings.templateExcludePatterns ?? [])],

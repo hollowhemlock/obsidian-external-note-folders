@@ -328,7 +328,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | --- | --- |
 | V3 + T4 | `already-correct` |
 | V3 + T0 + R2 | `move` actual folder to expected |
-| V3 + V2 with the same destination | Classify only this move as `competing-note-path`, including at confirmation. Keep other approved moves usable. |
+| V3 + V2 or another V3 with the same destination | Classify affected moves as `competing-note-path`, including at confirmation. Keep other approved moves usable. |
+| V3 renamed or assigned a different UUID after preview | Skip the stale move. Never promote a previously blocked row without a fresh preview. |
 | V3 + T2/T3 + R2 | `conflict`: `target-unmarked-occupied` |
 | V3 + T8/T9/T10 + R2 | `conflict`: target already bound or malformed |
 | V3 + T17 | `conflict`: `target-ignored` |

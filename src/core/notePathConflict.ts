@@ -29,6 +29,17 @@ export function assertDistinctBindingPaths(notePath: string, sourcePath: null | 
   }
 }
 
+export function describeNotePathConflict(expectedPath: string, notePaths: string[]): NotePathConflict | null {
+  if (notePaths.length <= 1) {
+    return null;
+  }
+  return {
+    expectedPath,
+    message: `These notes have the same target ${expectedPath}: ${notePaths.join(', ')}. Rename or move one note before binding.`,
+    notePaths
+  };
+}
+
 /** Assign can check a vault even before an external root has been configured. */
 export function findNotePathConflict(
   notePath: string,
@@ -53,12 +64,21 @@ export function findNotePathConflict(
       // An unrelated note without a supported derived path cannot claim this folder.
     }
   }
-  if (notePaths.length === 1) {
-    return null;
+  return describeNotePathConflict(expectedPath, notePaths);
+}
+
+/** Bulk checks derive each candidate once, independent of the number of approved moves. */
+export function indexNotePathsByTarget(eligibleNotePaths: Iterable<string>, root: string): Map<string, string[]> {
+  const pathsByTarget = new Map<string, string[]>();
+  for (const candidate of eligibleNotePaths) {
+    try {
+      const identity = normalizePathForIdentity(deriveExternalFolderPath(candidate, root));
+      const paths = pathsByTarget.get(identity) ?? [];
+      paths.push(candidate);
+      pathsByTarget.set(identity, paths);
+    } catch {
+      // An unsupported note cannot claim a derived target.
+    }
   }
-  return {
-    expectedPath,
-    message: `These notes have the same target ${expectedPath}: ${notePaths.join(', ')}. Rename or move one note before binding.`,
-    notePaths
-  };
+  return pathsByTarget;
 }

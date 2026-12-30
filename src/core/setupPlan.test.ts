@@ -11,6 +11,8 @@ import type {
   VaultScanResult
 } from './verify.ts';
 
+import { overlappingNotePaths } from './identifiedNoteTargets.ts';
+import { deriveExternalFolderPath } from './pathPolicy.ts';
 import {
   buildSetupPlan,
   validateSetupRestoration
@@ -20,6 +22,22 @@ const UUID = '123e4567-e89b-42d3-a456-426614174000';
 const EXTERNAL_ROOT = path.resolve('External');
 
 describe('external folder setup planning', () => {
+  it('reserves the vault branch for Assign and Setup when shortening changes an ancestor component', () => {
+    const externalRootPath = path.resolve('/Backups', 'x'.repeat(100));
+    const name = 'a'.repeat(233 - externalRootPath.length);
+    const owner = `${name}/${name}.md`;
+    const child = `${name}/Research.md`;
+    expect(path.dirname(deriveExternalFolderPath(child, externalRootPath))).not.toBe(deriveExternalFolderPath(owner, externalRootPath));
+    for (const [note, other] of [[owner, child], [child, owner]] as const) {
+      expect(overlappingNotePaths(note, [note, other, `${name}2.md`], externalRootPath)).toEqual([other]);
+      const targetPath = deriveExternalFolderPath(note, externalRootPath);
+      const vault = vaultScan({ bindings: new Map([[UUID, other]]) });
+      const plan = buildPlan(inspection({ externalRootPath, targetKind: 'missing', targetPath }), [other], vault, note);
+      expect(plan.action).toBe('block');
+      expect(plan.errors.join(' ')).toContain(other);
+    }
+  });
+
   it.each([inspection({ targetKind: 'missing' }), inspection(), inspection({ targetMarkerUuids: [UUID] })])(
     'requires distinct unbound owner paths before setup or marker import for %j',
     (target) => {

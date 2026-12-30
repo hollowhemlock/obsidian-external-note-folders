@@ -68,10 +68,13 @@ import { GroupAdoptionModal } from './GroupAdoptionModal.ts';
 import { addNoteLayoutSelector } from './noteLayout.ts';
 
 export interface GroupAdoptionHost {
+  assertNoKnownConflict?: (root: string, target: string, uuid?: string) => Promise<void>;
   assertNoPending?: (folder: string) => Promise<void>;
   changed: (folder: string, note: null | string) => void;
   completed?: (change: VerifiedBindingChange) => Promise<void> | void;
   mutate: (operation: () => Promise<void>) => Promise<void>;
+  observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
+  refresh?: () => Promise<void> | void;
   scans?: ExternalScanCoordinator;
   sequence: () => number;
   settings: () => { externalRootIgnorePatterns: string[]; externalRootPath: string; noteLayout?: NoteLayout; templateExcludePatterns?: string[] };
@@ -149,7 +152,9 @@ export class GroupAdoptionController {
       }
       this.assertTemplateScope(plan);
       await this.assertNoOverlappingAdoption([plan.folderPath, plan.expectedFolder]);
-      const checked = plan.inspectionPolicy ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths) : undefined;
+      const checked = plan.inspectionPolicy
+        ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths, plan.uuid)
+        : undefined;
       const snapshot = checked?.snapshot ?? await this.scan(control);
       if (plan.sourcePath && await this.readNote(plan.sourcePath) !== content) {
         throw new Error('Note changed. Preview again.');
@@ -379,6 +384,7 @@ export class GroupAdoptionController {
         if (!externalPlan) {
           return;
         }
+        const outcome = { moved: false };
         await this.mutate(false, async (control) => {
           await this.host.assertNoPending?.(folder);
           if (this.disposed || sequence !== this.host.sequence()) {
@@ -395,11 +401,20 @@ export class GroupAdoptionController {
             journalRootPath: buildJournalRootPath({ configDir: this.app.vault.configDir, pluginId: this.pluginId, vaultRootPath: this.roots().vault }),
             plan: fresh
           });
+          outcome.moved = result.succeeded;
           this.host.changed(folder, binding.note);
           status.setText(
             `${result.succeeded ? 'Move complete.' : 'Move stopped. Inspect source and destination before further action.'} Journal: ${result.journalPath}`
           );
         });
+        // Refresh only after both the mutation and the broad scan have released their slots.
+        if (outcome.moved && !this.disposed) {
+          try {
+            await this.host.refresh?.();
+          } catch {
+            new Notice('Move completed. Refresh the status report to verify the destination.');
+          }
+        }
       };
       execute().catch((error: unknown) => {
         status.setText(error instanceof Error ? error.message : String(error));
@@ -759,7 +774,7 @@ export class GroupAdoptionController {
     const expected = deriveExternalFolderPath(notePath, this.externalRoot());
     await this.host.assertNoPending?.(expected);
     await this.assertNoOverlappingAdoption([folder, expected]);
-    const checked = identity.kind === 'missing' ? await this.scopedScan(folder, expected, knownMarkerPaths, signal) : undefined;
+    const checked = identity.kind === 'missing' ? await this.scopedScan(folder, expected, knownMarkerPaths, undefined, signal) : undefined;
     const snapshot = checked?.snapshot ?? await this.scan(undefined, signal);
     const plan = buildGroupAdoptionPlan({
       folderPath: folder,
@@ -841,7 +856,9 @@ export class GroupAdoptionController {
     ) {
       throw new Error('Roots or ignore settings changed; restore them before resuming.');
     }
-    const checked = plan.inspectionPolicy ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths) : undefined;
+    const checked = plan.inspectionPolicy
+      ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths, plan.uuid)
+      : undefined;
     const evidence = checked?.snapshot ?? await this.scan(control);
     const scan = structuredClone(evidence);
     if (plan.inspectionPolicy) {
@@ -921,13 +938,20 @@ export class GroupAdoptionController {
         ...reservation,
         templateExcludePatterns: [...(this.host.settings().templateExcludePatterns ?? [])]
       });
-    return control ? inspect(control) : this.scans.run('Checking folder adoption or repair', inspect, { cancellable: true, ...(signal ? { signal } : {}) });
+    const snapshot = control
+      ? await inspect(control)
+      : await this.scans.run('Checking folder adoption or repair', inspect, { cancellable: true, ...(signal ? { signal } : {}) });
+    control?.signal.throwIfAborted();
+    // A rejected preview can still reveal a second copy of a previously known marker.
+    await this.host.observed?.(snapshot);
+    return snapshot;
   }
 
   private async scopedScan(
     folder: string,
     expected: string,
     knownMarkerPaths: readonly string[],
+    uuid: string | undefined,
     signal?: AbortSignal
   ): Promise<Awaited<ReturnType<typeof inspectAdoption>>> {
     const roots = this.roots();
@@ -936,7 +960,7 @@ export class GroupAdoptionController {
       this.noteCache.clear();
       this.cacheScope = scope;
     }
-    return inspectAdoption({
+    const checked = await inspectAdoption({
       externalRoot: roots.external,
       ignorePatterns: this.host.settings().externalRootIgnorePatterns,
       knownMarkerPaths,
@@ -946,6 +970,14 @@ export class GroupAdoptionController {
       templatePatterns: this.host.settings().templateExcludePatterns ?? [],
       vaultRoot: roots.vault
     });
+    // The originating Status tab can close or lose sight of a marker after filtering changes.
+    const root = checked.snapshot.externalRoot;
+    await this.host.assertNoKnownConflict?.(root, folder, uuid);
+    if (normalizePathForIdentity(folder) !== normalizePathForIdentity(expected)) {
+      await this.host.assertNoKnownConflict?.(root, expected);
+    }
+    signal?.throwIfAborted();
+    return checked;
   }
 }
 

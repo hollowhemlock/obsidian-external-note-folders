@@ -18,6 +18,7 @@ import {
 } from '../openRecoveryPresentation.ts';
 
 export interface NavigationAction {
+  closeOnSelect?: boolean;
   label: string;
   run: () => Promise<void>;
 }
@@ -27,7 +28,7 @@ export interface NavigationRow {
   text: string;
 }
 
-type Prompt = Pick<OpenExternalFolderRecoveryPlan, 'expectedState' | 'externalRootPath' | 'notePath' | 'uuid'>;
+type Prompt = { unchecked: string[] } & Pick<OpenExternalFolderRecoveryPlan, 'expectedState' | 'externalRootPath' | 'notePath' | 'uuid'>;
 const PROGRESS_INTERVAL_MS = 250;
 
 export class NavigationUi {
@@ -42,6 +43,9 @@ export class NavigationUi {
     const dialog = this.dialog('Search for the external folder?');
     dialog.contentEl.addClass('external-note-folders-wide-modal', 'external-note-folders-search-prompt');
     dialog.contentEl.createEl('p', { text: describeRecoveryReason(input.expectedState) });
+    for (const text of input.unchecked) {
+      dialog.contentEl.createEl('p', { text });
+    }
     renderModalDetails(dialog.contentEl, buildRecoveryDetails(input, 'Search in'));
     dialog.contentEl.createEl('p', { text: `${RECOVERY_SEARCH_DESCRIPTION} ${RECOVERY_SEARCH_FOOTER}` });
     this.action(dialog, { label: 'Search', run: search }, true);
@@ -65,7 +69,7 @@ export class NavigationUi {
     for (const row of rows) {
       dialog.contentEl.createEl('p', { text: row.text });
       for (const action of row.actions) {
-        this.action(dialog, action, !keepOpen);
+        this.action(dialog, action, !keepOpen || action.closeOnSelect === true);
       }
     }
     this.cancel(dialog);

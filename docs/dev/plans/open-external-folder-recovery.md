@@ -14,7 +14,8 @@ The status window has its own adoption workflow.
    layouts when needed. For `Alpha/Research.md`, either `Alpha.md` or
    `Alpha/Alpha.md` can supply the enclosing binding. Compare competing owners
    without choosing a default. Show each note with its verified locations.
-   A choice lasts one invocation and permits no repairs.
+   A choice lasts one invocation and permits no repairs. Dismiss the comparison
+   when starting a search for a selected owner so editing remains available.
 3. Without an owner, check only the note's exact mirrored directory. Open an
    existing unmarked directory. If another note owns it, offer to open that
    note or the folder. Dismissing the warning opens nothing. When ownership
@@ -23,7 +24,9 @@ The status window has its own adoption workflow.
 4. For a bound note, check the expected path and any known locations for its
    UUID. Keep relative paths in device-local storage per vault and root.
    Forget a location when a fresh check disproves it. Incomplete scans do
-   not establish absence or clear conflicts.
+   not establish absence or clear conflicts. A completed repair preview can
+   reveal another copy even when the repair is rejected. A marker at the
+   root counts as a conflict and cannot serve as a launch destination.
 5. An enclosing binding takes priority over a matching child directory.
    Check the exact child path for the notice without delaying the verified
    launch. **Show enclosing folder notices** defaults on. Turning it off
@@ -79,6 +82,7 @@ and applicable actions. A clean success needs no follow-up dialog.
 | --- | --- |
 | One verified destination with other valid UUID-named markers | Open and warn. Preserve all markers. |
 | Multiple known folders with the same UUID | Offer **Inspect** for each verified copy, even if one is expected. Save no preferred copy. |
+| Malformed or conflicting legacy marker, or only unchecked locations | Offer a search. Keep unresolved evidence visible and require explicit inspection of verified copies. Disable writes until the conflict is resolved. |
 | Missing expected folder with no match | Only a direct owner may explicitly create and mark the expected folder. |
 | Existing unmarked expected folder | Offer the shared [marker-only preview](../adr/0031-pragmatic-active-note-setup.md#marker-only-repair-for-an-identified-note) for an unambiguous owner, including from a supporting note. |
 | Different marker at expected path | Check known locations and offer to search for the requested UUID. |

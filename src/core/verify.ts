@@ -81,21 +81,12 @@ export function buildVerifyReport(
   vaultScan: VaultScanResult,
   externalScan: ExternalScanResult
 ): VerifyReport {
+  const issues = collectScanIssues(vaultScan, externalScan);
   const errors = [
-    ...formatDuplicateErrors('Vault', vaultScan.duplicatePaths),
-    ...formatDuplicateErrors('External root', externalScan.duplicatePaths),
-    ...formatDerivedPathCollisionErrors(vaultScan.bindings, externalScan),
-    ...vaultScan.invalidFrontmatter
-      .map((issue) => `Invalid frontmatter at ${issue.location}: ${issue.message}`),
-    ...externalScan.malformedMarkers
-      .map((issue) => `Malformed marker at ${issue.location}: ${issue.message}`),
-    ...(externalScan.markerConflicts ?? [])
-      .map((issue) => `Marker conflict at ${issue.location}: ${issue.message}`),
-    ...externalScan.accessErrors
-      .map((issue) => `External root access error at ${issue.location}: ${issue.message}`),
-    ...externalScan.ignoreErrors
-      .map((issue) => `Invalid external root ignore pattern ${issue.pattern}: ${issue.message}`)
+    ...issues.errors,
+    ...formatDerivedPathCollisionErrors(vaultScan.bindings, externalScan)
   ].sort();
+  const { warnings } = issues;
 
   const classificationOmitted = externalScan.accessErrors.length > 0 || externalScan.ignoreErrors.length > 0;
   const ignoreMatcher = buildExternalRootIgnoreMatcher(externalScan.rootPath, externalScan.ignorePatterns);
@@ -104,13 +95,6 @@ export function buildVerifyReport(
   const okRows: VerifyTableRow[] = [];
   const unavailable: string[] = [];
   const unavailableRows: VerifyTableRow[] = [];
-  const warnings = [
-    ...(externalScan.legacyMarkers ?? [])
-      .map((marker) => `Legacy marker at ${marker.markerPath} should be migrated to ${marker.uuid}.exnf.`),
-    ...formatIgnoredDirectoryWarnings(externalScan.ignoredDirectories),
-    ...externalScan.skippedDirectories
-      .map((issue) => `Skipped external directory at ${issue.location}: ${issue.message}`)
-  ];
   const warningRows: VerifyTableRow[] = [];
 
   if (!classificationOmitted) {
@@ -178,7 +162,7 @@ export function buildVerifyReport(
       summaryText,
       unavailableRows: sortRows(unavailableRows),
       warningRows: sortRows(warningRows),
-      warnings: warnings.sort()
+      warnings
     }),
     ok: ok.sort(),
     okRows: sortRows(okRows),
@@ -186,8 +170,34 @@ export function buildVerifyReport(
     unavailable: unavailable.sort(),
     unavailableRows: sortRows(unavailableRows),
     warningRows: sortRows(warningRows),
-    warnings: warnings.sort()
+    warnings
   };
+}
+
+/** Verify and drift also report derived path collisions. Reconcile handles those per move. */
+export function collectScanIssues(vaultScan: VaultScanResult, externalScan: ExternalScanResult): { errors: string[]; warnings: string[] } {
+  const errors = [
+    ...formatDuplicateErrors('Vault', vaultScan.duplicatePaths),
+    ...formatDuplicateErrors('External root', externalScan.duplicatePaths),
+    ...vaultScan.invalidFrontmatter
+      .map((issue) => `Invalid frontmatter at ${issue.location}: ${issue.message}`),
+    ...externalScan.malformedMarkers
+      .map((issue) => `Malformed marker at ${issue.location}: ${issue.message}`),
+    ...(externalScan.markerConflicts ?? [])
+      .map((issue) => `Marker conflict at ${issue.location}: ${issue.message}`),
+    ...externalScan.accessErrors
+      .map((issue) => `External root access error at ${issue.location}: ${issue.message}`),
+    ...externalScan.ignoreErrors
+      .map((issue) => `Invalid external root ignore pattern ${issue.pattern}: ${issue.message}`)
+  ];
+  const warnings = [
+    ...(externalScan.legacyMarkers ?? [])
+      .map((marker) => `Legacy marker at ${marker.markerPath} should be migrated to ${marker.uuid}.exnf.`),
+    ...formatIgnoredDirectoryWarnings(externalScan.ignoredDirectories),
+    ...externalScan.skippedDirectories
+      .map((issue) => `Skipped external directory at ${issue.location}: ${issue.message}`)
+  ];
+  return { errors: errors.sort(), warnings: warnings.sort() };
 }
 
 function buildMarkdownReport(input: {

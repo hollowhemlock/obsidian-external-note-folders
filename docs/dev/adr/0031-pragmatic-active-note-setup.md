@@ -33,8 +33,10 @@ exception to ADR-0008, not automatic reverse reconciliation.
 still never creates note identity. Both assignment and setup require distinct
 expected paths among eligible notes, even when neither layout has a UUID.
 Assignment uses vault path derivation without checking external availability.
-Recheck before effects and on resume. Preserve any interrupted work if another
-note now claims the destination.
+Compare both the vault hierarchy and the physical target after path shortening.
+Read overlapping notes through the adapter before effects and on resume.
+Restoration also reads every eligible note to check UUID ownership. Preserve
+any interrupted work if another note now claims the destination.
 
 A supporting note can request a marker-only preview for one unambiguous
 enclosing owner. Name the owner, its UUID, target and exact marker. Require
@@ -72,8 +74,10 @@ rules, tracked paths, and metadata exclusions. Intentional omissions are disclos
 not blockers. Required read failures, unignored links, repository-validation
 failures, overlapping identified reservations, and observed marker conflicts block.
 Ordinary descendant notes without UUIDs do not reserve the identified parent's
-binding. Known competing UUID locations are rechecked; no whole-root scan is
-required, and scoped checks do not establish exhaustive uniqueness.
+binding. Recheck known copies of the UUID and known ancestor or descendant
+markers of any UUID, including locations now excluded from discovery.
+Missing evidence from a filtered scan cannot clear a known conflict.
+Scoped checks do not establish exhaustive uniqueness.
 
 The pure repair plan captures identity, root, target, policy, omissions, known
 locations, and mutation sequence. Confirmation permits exclusive marker creation

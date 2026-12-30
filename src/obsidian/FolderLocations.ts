@@ -8,10 +8,8 @@ import path from 'node:path';
 
 import type { ExternalScanResult } from '../core/verify.ts';
 
-import {
-  assertPathIsWithinRoot,
-  normalizePathForIdentity as identity
-} from '../core/pathPolicy.ts';
+import { pathsOverlap } from '../core/groupAdoption.ts';
+import { normalizePathForIdentity as identity } from '../core/pathPolicy.ts';
 import { isCanonicalUuid } from '../core/uuid.ts';
 
 /** Positive observations only. Never infer absence from a partial or filtered scan. */
@@ -47,11 +45,28 @@ export class FolderLocations {
     return [...this.entries(root).get(uuid) ?? []].map((relative) => path.resolve(root, relative));
   }
 
-  public observed(scan: ExternalScanResult): void {
-    if (!path.isAbsolute(scan.rootPath)) {
+  /** Include other identities when their markers could create a nested binding. */
+  public knownForWrite(root: string, uuid: string, targetPath: string): string[] {
+    if (!path.isAbsolute(root)) {
+      return [];
+    }
+    const folders = new Set<string>();
+    for (const [id, paths] of this.entries(root)) {
+      for (const relative of paths) {
+        const folder = path.resolve(root, relative);
+        if (id === uuid || !relative || pathsOverlap(folder, targetPath)) {
+          folders.add(folder);
+        }
+      }
+    }
+    return [...folders];
+  }
+
+  public observed(scan: ExternalScanResult, root = scan.rootPath): void {
+    if (!path.isAbsolute(scan.rootPath) || !path.isAbsolute(root)) {
       return;
     }
-    const entries = this.entries(scan.rootPath);
+    const entries = this.entries(root);
     let changed = false;
     for (const [uuid, folder] of scan.bindings) {
       for (const match of scan.duplicatePaths.get(uuid) ?? [folder]) {
@@ -59,21 +74,20 @@ export class FolderLocations {
       }
     }
     if (changed) {
-      this.save(scan.rootPath);
+      this.save(root);
     }
   }
 
   private add(entries: Map<string, Set<string>>, root: string, uuid: string, folder: string): boolean {
-    if (!isCanonicalUuid(uuid)) {
+    if (!isCanonicalUuid(uuid) || !path.isAbsolute(folder) || folder.includes('\0')) {
       return false;
     }
-    try {
-      assertPathIsWithinRoot(root, folder);
-    } catch {
+    // Keep all in-root observations, including the root itself. Navigation checks eligibility separately.
+    const relative = path.relative(root, folder);
+    if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
       return false;
     }
     const paths = entries.get(uuid) ?? new Set<string>();
-    const relative = path.relative(root, folder);
     if (paths.has(relative)) {
       return false;
     }

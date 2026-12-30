@@ -8,12 +8,15 @@ import {
   toExternalRelativeDisplayPath
 } from './displayPath.ts';
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
-import { findNotePathConflict } from './notePathConflict.ts';
+import {
+  describeNotePathConflict,
+  indexNotePathsByTarget
+} from './notePathConflict.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
 } from './pathPolicy.ts';
-import { buildVerifyReport } from './verify.ts';
+import { collectScanIssues } from './verify.ts';
 
 export interface ReconcileAlreadyCorrectRow {
   currentExternalFolder: string;
@@ -36,6 +39,7 @@ export type ReconcileConflictReason =
   | 'ancestor-bound-folder'
   | 'competing-note-path'
   | 'descendant-bound-folder'
+  | 'note-ownership-changed'
   | 'source-missing'
   | 'source-outside-root'
   | 'target-bound-to-different-uuid'
@@ -115,10 +119,10 @@ export function buildReconcilePlan(input: {
   notePaths: readonly string[];
   vaultScan: VaultScanResult;
 }): ReconcilePlan {
-  const verifyReport = buildVerifyReport(input.vaultScan, input.externalScan);
+  const { errors, warnings } = collectScanIssues(input.vaultScan, input.externalScan);
   const rows: ReconcilePlanRow[] = [];
 
-  if (!verifyReport.hasIntegrityErrors) {
+  if (!errors.length) {
     const context = buildPlannerContext(input.externalScan);
     for (const [uuid, notePath] of sortEntries(input.vaultScan.bindings)) {
       rows.push(buildVaultRow({
@@ -139,22 +143,22 @@ export function buildReconcilePlan(input: {
     }
   }
 
-  const sortedRows = sortRows(checkReconcileNotePaths(rows, input.notePaths, input.externalScan.rootPath));
-  const summaryText = buildSummaryText(verifyReport.errors, verifyReport.warnings, sortedRows);
+  const sortedRows = sortRows(checkReconcileNotePaths(rows, input.notePaths, input.externalScan.rootPath, input.vaultScan));
+  const summaryText = buildSummaryText(errors, warnings, sortedRows);
   return {
-    errors: verifyReport.errors,
+    errors,
     externalRootPath: input.externalScan.rootPath,
-    hasGlobalErrors: verifyReport.hasIntegrityErrors,
+    hasGlobalErrors: errors.length > 0,
     markdownReport: buildMarkdownReport({
-      errors: verifyReport.errors,
+      errors,
       rows: sortedRows,
       summaryText,
-      warnings: verifyReport.warnings
+      warnings
     }),
     mutationSequence: input.mutationSequence,
     rows: sortedRows,
     summaryText,
-    warnings: verifyReport.warnings
+    warnings
   };
 }
 
@@ -174,12 +178,39 @@ export function buildSelectedReconcilePlan(externalScan: ExternalScanResult, not
 }
 
 /** Only downgrade approved moves. A conflict resolved after preview still needs a new plan. */
-export function checkReconcileNotePaths(rows: readonly ReconcilePlanRow[], notePaths: readonly string[], root: string): ReconcilePlanRow[] {
+export function checkReconcileNotePaths(
+  rows: readonly ReconcilePlanRow[],
+  notePaths: readonly string[],
+  root: string,
+  vaultScan: VaultScanResult
+): ReconcilePlanRow[] {
+  if (!rows.some((row) => row.kind === 'move')) {
+    return [...rows];
+  }
+  // A note may disappear between reading bindings and listing current paths.
+  // Keep its claim as conflict evidence without approving a move for it.
+  const eligible = new Set(notePaths);
+  const candidates = new Set([...eligible, ...vaultScan.bindings.values()]);
+  const pathsByTarget = indexNotePathsByTarget(candidates, root);
   return rows.map((row) => {
     if (row.kind !== 'move') {
       return row;
     }
-    const conflict = findNotePathConflict(row.notePath, notePaths, root);
+    const owners = pathsByTarget.get(normalizePathForIdentity(row.targetPath)) ?? [];
+    if (
+      !eligible.has(row.notePath) || !owners.includes(row.notePath) || vaultScan.bindings.get(row.uuid) !== row.notePath
+      || vaultScan.duplicatePaths.has(row.uuid)
+    ) {
+      return buildConflict({
+        currentExternalFolder: row.currentExternalFolder,
+        message: 'The original note no longer uniquely owns this UUID at the approved path. Run reconcile again.',
+        notePath: row.notePath,
+        reason: 'note-ownership-changed',
+        targetExternalFolder: row.targetExternalFolder,
+        uuid: row.uuid
+      });
+    }
+    const conflict = describeNotePathConflict(row.targetPath, owners);
     return conflict
       ? buildConflict({
         currentExternalFolder: row.currentExternalFolder,

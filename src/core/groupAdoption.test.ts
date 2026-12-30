@@ -19,6 +19,7 @@ import {
   queryLeaves
 } from './leafQuery.ts';
 import { buildLeafReport } from './leafReport.ts';
+import { deriveExternalFolderPath } from './pathPolicy.ts';
 
 const UUID = '11111111-1111-4111-8111-111111111111';
 function addNote(input: ReturnType<typeof fixture>, relativePath: string, uuid = ''): void {
@@ -144,6 +145,22 @@ describe('adoption resume evidence', () => {
 });
 
 describe('explicit folder group adoption', () => {
+  it('blocks reservations in a shortened branch for both in-place binding and pre-rename assignment', () => {
+    const input = fixture();
+    const root = path.resolve('/Backups', 'x'.repeat(100));
+    input.snapshot.externalRoot = root;
+    input.folderPath = path.join(root, 'Beta');
+    input.snapshot.folders = [input.folderPath];
+    const name = 'a'.repeat(233 - root.length);
+    const note = { aliases: [], path: `${name}/Research.md` };
+    addNote(input, note.path);
+    addNote(input, `${name}.md`, '223e4567-e89b-42d3-a456-426614174000');
+    input.snapshot.folders.push(deriveExternalFolderPath(note.path, root));
+    for (const move of [true, false]) {
+      expect(() => buildGroupAdoptionPlan({ ...input, move, note })).toThrow(`${name}.md`);
+    }
+  });
+
   it.each(['inside', 'beside'] as const)('honors the %s layout only on creation and explicit note moves', (layout) => {
     const input = fixture();
     const target = layout === 'inside' ? 'Projects/Example/Example.md' : 'Projects/Example.md';

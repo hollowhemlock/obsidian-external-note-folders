@@ -544,7 +544,7 @@
         "R2",
         "R3"
       ],
-      "notes": "Checks destination, inherited notices, inspection with unchecked copies, cache isolation, cancellation, changed exclusions and focus after note switches."
+      "notes": "Checks root-level duplicates across restarts, marker swaps during delayed checks, searches with malformed or unchecked evidence, editor access, inherited notices, cache isolation, cancellation and focus after note switches."
     },
     {
       "kind": "unit-test",
@@ -559,7 +559,7 @@
         "T23",
         "T24"
       ],
-      "notes": "Assign checks overlapping notes without relying on cached metadata. Recovery rechecks unique ownership, exclusions and marker topology before writing."
+      "notes": "Assign, Setup and bulk adoption check overlapping notes without relying on cached metadata. Recovery rechecks ownership, exclusions and marker topology, including remembered conflicts below ignored directories and through a root alias."
     },
     {
       "kind": "unit-test",
@@ -580,7 +580,7 @@
       "stateIds": [
         "V11"
       ],
-      "notes": "Assignment and setup block competing unassigned layouts before writing. Reconcile skips only the affected move if a competing unbound note appears before or after preview."
+      "notes": "Assignment and setup block competing unassigned layouts before writing. Reconcile skips affected moves when an owner changes or a competing layout appears before or after preview."
     },
     {
       "kind": "unit-test",

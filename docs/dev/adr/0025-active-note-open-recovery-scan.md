@@ -59,10 +59,16 @@ whether exact-name candidate folders were available for adoption.
    evidence or conflicting legacy markers prevent automatic opening. Multiple
    known folders for one UUID require explicit inspection, even when one is
    expected. Keep unchecked locations visible and allow explicit inspection
-   of the verified copies. Include verified adoption results in the device's
-   known locations even after Status closes. Never record a preferred copy.
+   of the verified copies. Retain observations from completed Status and
+   adoption scans, even when the proposed repair is rejected. Resolve aliases
+   to the same device root. Treat a UUID on the root itself as conflict evidence
+   until a fresh check disproves it. Never launch the root as a binding or
+   record a preferred copy.
 5. Ask before searching for an unresolved UUID by default. Automatic search
-   skips the question. Keep the editor usable and show progress and Cancel.
+   skips the question. A malformed marker, conflicting legacy marker or
+   unchecked remembered location still permits searching for a verified copy.
+   Close the owner comparison when starting a search. Keep the editor usable
+   and show progress and Cancel.
    At most one broad external scan may run across commands and tabs. Report
    busy work and let the user retry. Cancellation suppresses late results and
    cache updates. Keep the scan reserved until outstanding reads settle.
@@ -71,7 +77,8 @@ whether exact-name candidate folders were available for adoption.
    errors separately from absence. Show recovery details for unresolved
    results and offer safe actions only for an unambiguous owner.
 7. Recheck the source, owner, UUID, root and destination before acting on
-   delayed results. A single verified match can open without a follow-up
+   delayed results. Verify the destination again after slow secondary checks.
+   A single verified match without conflicting evidence can open without a follow-up
    dialog if the starting note is still active. After a note switch, offer
    **Open** or **Review** without taking focus. Apply this rule to targeted
    lookups and prompts as well as broad searches.

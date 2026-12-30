@@ -77,7 +77,7 @@ Reconcile is never automatic. The command builds a dry-run plan first and moves 
 - `Report external folder drift`: Read-only report that compares current note-derived external folder paths against existing external folders, highlights integrity errors, missing/orphaned/unexpected/occupied paths, and suggests likely matches.
 - `External folder status`: Opens or focuses the shared status tree for the active vault and external root. Defaults to filtering external folders using shared exclusions and repository Git ignore rules. Use the explicit unfiltered rescan for exhaustive external discovery. Inspect exact-path, YAML, and marker evidence; preview adoption or a selected binding repair before confirming. Refresh explicitly to rescan; Cancel retains the previous result. The existing command ID and hotkeys remain unchanged.
 - `Resume folder adoption…`: Lists pending single-folder operations, even when their markers hide them from the unmarked report. Revalidates before resuming. An uncertain rename requires manual inspection of note locations and links before verifying completion.
-- `Reconcile external folders`: Previews moves to current note-derived paths. After confirmation, a competing note blocks only the affected move. Execution stops on the first filesystem failure and never deletes folders or markers.
+- `Reconcile external folders`: Previews moves to current note-derived paths. After confirmation, EXNF rechecks each owner and skips moves whose note was renamed, lost its UUID or shares a destination with another note. Execution stops on the first filesystem failure and never deletes folders or markers.
 - `Migrate legacy marker files`: Builds a dry-run plan that renames legacy fixed `.exnf` markers to `<uuid>.exnf` and executes only after explicit confirmation.
 
 Every report and dry-run plan begins with the absolute active-vault path and configured external-root path. The same context is prepended to its copyable text so captured reports can be traced to the filesystem roots they describe.
@@ -91,10 +91,12 @@ Supporting notes such as `Alpha/Research.md` can stay where they are.
 
 ## Pragmatic Solution
 
-Normal setup checks the active note and competing note paths in the vault.
-External checks stay within the expected path, its ancestors and any existing
-target subtree. Restoring an imported marker requires scanning the entire
-non-ignored root because the UUID could also exist in another folder.
+Setup reads the active note and notes that could own the same branch, even
+when Obsidian has yet to index their frontmatter. Shortening a long external
+path preserves the original vault hierarchy for ownership checks. External
+checks cover the expected path, its ancestors, any existing target subtree
+and known conflicts. Restoring an imported marker also checks all eligible
+vault notes and the entire non-ignored root for duplicate identities.
 
 For canonical `<uuid>.exnf` markers, the filename is the whole identity. Marker
 contents are opaque and may be empty or contain arbitrary data; the plugin never
@@ -237,9 +239,12 @@ your notes, markers and files unchanged.
 - **Competing owners or locations.** Compare the notes and verified paths. You
   can inspect each verified folder without saving a preference. If a known
   copy becomes unreadable, it stays visible as unchecked and no copy opens
-  automatically. Resolve the conflict before repairing a binding.
+  automatically. A marker at the external root counts as conflict evidence.
+  Resolve the conflict before repairing a binding.
 
 When a UUID cannot be located, Open asks before searching the external root.
+A malformed marker or an unchecked remembered copy still allows a search
+for a healthy copy. Inspect verified results while the conflict remains.
 Enable **Search automatically for moved folders** to skip the question.
 You can keep editing, follow progress or cancel. If you switch notes during
 any lookup, a notice offers to open or review the result when you are ready.

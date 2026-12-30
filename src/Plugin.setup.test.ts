@@ -14,6 +14,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile
 } from 'node:fs/promises';
 import os from 'node:os';
@@ -27,9 +28,12 @@ import {
   vi
 } from 'vitest';
 
+import type { AdoptionPlan } from './core/adoptionPlan.ts';
 import type { OpenExternalFolderRecoveryPlan } from './core/openExternalFolderRecovery.ts';
 import type { ReconcilePlan } from './core/reconcilePlan.ts';
 import type { SetupPlan } from './core/setupPlan.ts';
+import type { FolderLocations } from './obsidian/FolderLocations.ts';
+import type { MarkerRepairController } from './obsidian/MarkerRepairController.ts';
 import type { OpenRecoveryModalInput } from './OpenRecoveryModal.ts';
 import type { AdoptionExecutionOperations } from './storage/adoptionExecutor.ts';
 import type {
@@ -40,6 +44,8 @@ import type {
 import { NavigationUi } from './obsidian/NavigationUi.ts';
 import { Plugin } from './Plugin.ts';
 import { DEFAULT_SETTINGS } from './PluginSettings.ts';
+import { readAdoptionJournal } from './storage/adoptionExecutor.ts';
+import { scanAdoptionAudit } from './storage/auditScan.ts';
 import { openExternalFolderInFileManager } from './storage/boundExternalFolder.ts';
 import { scanExternalRoot } from './storage/scanExternalRoot.ts';
 import {
@@ -85,12 +91,17 @@ const OTHER_UUID = '223e4567-e89b-42d3-a456-426614174000';
 interface SetupCommands {
   assertNoPendingMarkerRepair: (folder: string) => Promise<void>;
   buildAdoptionExecutionOperations: (root: string) => AdoptionExecutionOperations;
+  buildExactPathAdoptionAnalysis: () => Promise<{ plan: AdoptionPlan }>;
   buildSetupExecutionOperations: () => SetupExecutionOperations;
   buildSetupPlanForFile: (file: TFile) => Promise<SetupPlan>;
   checkScopedSetup: (notePath: string, journal?: SetupJournal) => Promise<SetupPlan>;
   getActiveMarkdownFile: () => null | TFile;
+  locations: FolderLocations;
+  markerRepairs: () => MarkerRepairController;
   mutationSequence: number;
+  observeAudit: (scan: Awaited<ReturnType<typeof scanExternalRoot>>) => Promise<void>;
   openRecoveryModal: (plan: OpenExternalFolderRecoveryPlan, opened: null | string) => void;
+  runAdoptionResumeCommand: (journalPath: string) => Promise<void>;
   runAssignUuidCommand: () => Promise<void>;
   runMutatingCommand: (action: string, operation: () => Promise<unknown>) => Promise<void>;
   runOpenExternalFolderCommand: () => Promise<void>;
@@ -234,6 +245,163 @@ describe('setup command safety', () => {
     expect(await readdir(folder)).toEqual([`${UUID}.exnf`]);
     expect(openExternalFolderInFileManager).toHaveBeenCalledExactlyOnceWith(folder);
     expect(scanExternalRoot).toHaveBeenCalledOnce();
+  });
+
+  it.each(['preview', 'confirmation', 'folder creation'] as const)('checks uncached parents at setup %s without scanning the root', async (stage) => {
+    const f = await createFixture();
+    f.file.path = 'Alpha/Research.md';
+    const external = path.join(f.root, 'external');
+    f.plugin.settings.externalRootPath = external;
+    await mkdir(external);
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    const plan = await f.commands.buildSetupPlanForFile(f.file);
+    expect(plan.action).toBe('create-new');
+    if (stage === 'folder creation') {
+      const operations = f.commands.buildSetupExecutionOperations();
+      vi.spyOn(f.commands, 'buildSetupExecutionOperations').mockImplementation(() => {
+        f.addOwner('Alpha.md');
+        return operations;
+      });
+    } else {
+      f.addOwner('Alpha.md');
+    }
+    if (stage === 'preview') {
+      const blocked = await f.commands.buildSetupPlanForFile(f.file);
+      expect(blocked.action).toBe('block');
+      expect(blocked.errors.join(' ')).toContain('Alpha.md');
+    } else {
+      await f.commands.runSetupExecuteCommand(plan);
+    }
+    expect(await readdir(external)).toEqual([]);
+    expect(f.writeNote).not.toHaveBeenCalled();
+    expect(scanExternalRoot).not.toHaveBeenCalled();
+  });
+
+  it('blocks restoring an imported marker owned by an uncached note', async () => {
+    const f = await createFixture();
+    await writeFile(f.markerPath, '');
+    f.addOwner('Other.md', UUID);
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    const plan = await f.commands.buildSetupPlanForFile(f.file);
+    expect(plan.action).toBe('block');
+    expect(plan.errors).toContain(`Marker UUID ${UUID} already belongs to a vault note.`);
+    expect(f.writeNote).not.toHaveBeenCalled();
+  });
+
+  it('blocks resumed setup when an uncached descendant has claimed the target', async () => {
+    const f = await createFixture();
+    const journal = await interruptBeforeNote(f);
+    const before = await readFile(journal.journalPath, 'utf8');
+    f.addOwner('Alpha/Research.md');
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    await f.commands.runSetupResumeCommand(journal);
+    expect(f.writeNote).not.toHaveBeenCalled();
+    expect(await readFile(journal.journalPath, 'utf8')).toBe(before);
+  });
+
+  it.each(['marker', 'frontmatter'] as const)('rechecks uncached vault and physical ancestors at the bulk %s write', async (stage) => {
+    const f = await createFixture();
+    f.file.path = 'Alpha/Research.md';
+    const folder = path.join(f.targetPath, 'Research');
+    await mkdir(folder);
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    const row = { externalFolder: 'Alpha/Research', folderPath: folder, kind: 'adopt' as const, notePath: f.file.path };
+    const operations = f.commands.buildAdoptionExecutionOperations(f.root);
+    async function attempt(): Promise<void> {
+      return stage === 'marker' ? operations.writeMarker(row, UUID) : operations.writeNoteUuid(row, UUID);
+    }
+    expect((await f.commands.buildExactPathAdoptionAnalysis()).plan.rows).toContainEqual(expect.objectContaining({ kind: 'adopt', notePath: f.file.path }));
+    if (stage === 'frontmatter') {
+      await operations.writeMarker(row, UUID);
+    }
+    await writeFile(path.join(f.targetPath, `${OTHER_UUID}.exnf`), '');
+    await expect(attempt()).rejects.toThrow('topology');
+    await rm(path.join(f.targetPath, `${OTHER_UUID}.exnf`));
+    f.addOwner('Alpha.md');
+    await expect(attempt()).rejects.toThrow('ownership');
+    if (stage === 'marker') {
+      expect((await f.commands.buildExactPathAdoptionAnalysis()).plan.rows).toContainEqual(expect.objectContaining({
+        notePath: f.file.path,
+        reason: 'ancestor-identified-note'
+      }));
+    }
+    expect(f.writeNote).not.toHaveBeenCalled();
+    expect(await readdir(folder)).toEqual(stage === 'marker' ? [] : [`${UUID}.exnf`]);
+  });
+
+  it('rejects a resumed bulk UUID claimed by a newly synced note outside the target branch', async () => {
+    const f = await createFixture();
+    const journal = path.join(f.root, 'bulk.json');
+    await writeFile(f.markerPath, '');
+    await writeFile(
+      journal,
+      JSON.stringify({
+        completedAt: null,
+        entries: [{
+          completedAt: null,
+          externalFolder: 'Alpha',
+          folderPath: f.targetPath,
+          message: null,
+          notePath: 'Alpha.md',
+          outcome: 'pending',
+          stage: 'frontmatter-write',
+          startedAt: null,
+          uuid: UUID
+        }],
+        externalRootPath: f.root,
+        kind: 'external-folder-adoption',
+        runId: 'bulk',
+        schemaVersion: 1,
+        startedAt: '2026-01-01T00:00:00.000Z'
+      })
+    );
+    const before = await readAdoptionJournal(journal);
+    f.addOwner('Unrelated.md', UUID);
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    await expect(f.commands.runAdoptionResumeCommand(journal)).rejects.toThrow('Another vault note');
+    expect(await readAdoptionJournal(journal)).toEqual(before);
+    expect(f.writeNote).not.toHaveBeenCalled();
+    expect(await readdir(f.targetPath)).toEqual([`${UUID}.exnf`]);
+  });
+
+  it.each(['same UUID', 'nested UUID'] as const)('keeps known %s evidence after closing unfiltered Status under a root alias', async (kind) => {
+    const f = await createFixture();
+    const root = await realpath(f.root);
+    const external = path.join(root, 'real', 'external');
+    const alias = path.join(root, 'alias');
+    const targetPath = path.join(external, 'Alpha');
+    await mkdir(targetPath, { recursive: true });
+    await symlink(path.dirname(external), alias, process.platform === 'win32' ? 'junction' : 'dir');
+    const folder = kind === 'same UUID' ? path.join(external, 'Archive', 'Alpha') : path.join(targetPath, 'dist');
+    const marker = path.join(folder, `${kind === 'same UUID' ? UUID : OTHER_UUID}.exnf`);
+    await mkdir(folder, { recursive: true });
+    await writeFile(marker, '');
+    f.plugin.settings.externalRootPath = path.join(alias, 'external');
+    f.plugin.settings.externalRootIgnorePatterns = ['Archive/', 'Alpha/dist/'];
+    f.frontmatter['exnf'] = UUID;
+    f.plugin.app.vault.adapter.list = async (): Promise<{ files: string[]; folders: string[] }> => ({ files: ['Alpha.md'], folders: [] });
+    const audit = await scanAdoptionAudit(f.targetPath, f.plugin.settings.externalRootPath, { statusScanMode: 'unfiltered' });
+    await f.commands.observeAudit(audit.external);
+    const repair = f.commands.markerRepairs();
+    const context = { externalRootPath: external, ignorePatterns: [], knownFolders: [], notePath: 'Alpha.md', targetPath, templatePatterns: [], uuid: UUID };
+    const plan = await repair.check(context);
+    expect(plan.knownMatches).toEqual([folder]);
+    await expect(repair.execute(plan)).rejects.toThrow(folder);
+    expect(await readdir(targetPath)).not.toContain(`${UUID}.exnf`);
+    await rm(marker);
+    expect((await repair.check(context)).errors).toEqual([]);
+  });
+
+  it('does not restore an imported UUID when a known copy is excluded from the next scan', async () => {
+    const f = await createFixture();
+    await writeFile(f.markerPath, '');
+    const copy = path.join(f.root, 'Archive');
+    await mkdir(copy);
+    await writeFile(path.join(copy, `${UUID}.exnf`), '');
+    f.commands.locations.observed(await scanExternalRoot(f.root));
+    f.plugin.settings.externalRootIgnorePatterns = ['Archive/'];
+    expect((await f.commands.buildSetupPlanForFile(f.file)).action).toBe('block');
+    expect(f.writeNote).not.toHaveBeenCalled();
   });
 
   it('rejects a stale plan without advancing mutation sequence or writing', async () => {
@@ -391,6 +559,33 @@ describe('setup command safety', () => {
     expect(await readdir(path.join(external, 'Beta'))).toEqual([`${OTHER_UUID}.exnf`]);
     expect(await readdir(external)).not.toContain('Alpha');
     expect(f.writeNote).not.toHaveBeenCalled();
+  });
+
+  it.each(['renamed', 'reassigned'] as const)('skips only the stale move when an owner is %s after preview', async (change) => {
+    const f = await createFixture();
+    f.frontmatter['exnf'] = UUID;
+    f.addOwner('Beta.md');
+    const external = path.join(f.root, 'external');
+    f.plugin.settings.externalRootPath = external;
+    for (const [name, id] of [['Alpha', UUID], ['Beta', OTHER_UUID]] as const) {
+      const folder = path.join(external, 'Archive', name);
+      await mkdir(folder, { recursive: true });
+      await writeFile(path.join(folder, `${id}.exnf`), '');
+    }
+    await f.commands.runReconcileCommand();
+    const plan = reconcile.mock.calls[0]![0];
+    expect(plan.rows.map((row) => row.kind)).toEqual(['move', 'move']);
+    if (change === 'renamed') {
+      Object.assign(f.file, { path: 'Renamed.md' });
+    } else {
+      const read = f.plugin.app.vault.adapter.read.bind(f.plugin.app.vault.adapter);
+      f.plugin.app.vault.adapter.read = async (file): Promise<string> =>
+        file === f.file.path ? '---\nexnf: 33333333-3333-4333-8333-333333333333\n---\n' : read(file);
+    }
+    await f.commands.runReconcileExecuteCommand(plan);
+    expect(await readdir(path.join(external, 'Archive', 'Alpha'))).toEqual([`${UUID}.exnf`]);
+    expect(await readdir(path.join(external, 'Beta'))).toEqual([`${OTHER_UUID}.exnf`]);
+    expect(await readdir(external)).not.toContain('Alpha');
   });
 
   it('omits excluded templates from setup identity and descendant reservations', async () => {
@@ -635,7 +830,12 @@ describe('setup command safety', () => {
       vault: {
         adapter: {
           getBasePath: () => root,
-          read: async () => typeof frontmatter['exnf'] === 'string' ? `---\nexnf: ${frontmatter['exnf']}\n---\n` : 'note without identity'
+          read: async (notePath: string) => {
+            if (notePath !== file.path && files.some((candidate) => candidate.path === notePath && metadata.has(candidate))) {
+              return readFile(path.join(root, notePath), 'utf8');
+            }
+            return notePath === file.path && typeof frontmatter['exnf'] === 'string' ? `---\nexnf: ${frontmatter['exnf']}\n---\n` : 'note without identity';
+          }
         },
         configDir: '.test-config',
         getAbstractFileByPath: (notePath: string) => files.find((note) => note.path === notePath),

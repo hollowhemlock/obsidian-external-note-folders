@@ -6,6 +6,7 @@ import type { AuditSnapshot } from './auditTypes.ts';
 
 import { isIntentionalExclusion } from './adoptionPolicy.ts';
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
+import { logicalNoteIdentity } from './identifiedNoteTargets.ts';
 import { navigationOwnerPaths } from './navigationOwnerPaths.ts';
 import { assertDistinctBindingPaths } from './notePathConflict.ts';
 import {
@@ -102,7 +103,7 @@ export function buildGroupAdoptionPlan(input: {
   assertDistinctBindingPaths(notePath, sourcePath, scan.notes.map((entry) => entry.relativePath), scan.externalRoot);
   const targets = [folderPath, expectedFolder];
   validateEvidence(scan, targets, uuid, reusing, !!input.inspectionPolicy);
-  const descendants = validateReservedTargets(scan, targets, sourcePath, folderPath);
+  const descendants = validateReservedTargets(scan, notePath, sourcePath, folderPath, expectedFolder);
   const warnings = inheritanceWarnings(scan, sourcePath, notePath);
   if (normalizePathForIdentity(expectedFolder) !== normalizePathForIdentity(folderPath)) {
     warnings.push(`Neither item moves. Reconcile would target ${expectedFolder}.`);
@@ -224,28 +225,40 @@ function validateEvidence(scan: AuditSnapshot, targets: string[], uuid: string, 
 }
 function validateReservedTargets(
   scan: AuditSnapshot,
-  targets: string[],
+  notePath: string,
   selectedPath: null | string,
-  folderPath: string
+  folderPath: string,
+  expectedFolder: string
 ): string[] {
   const descendants: string[] = [];
+  const logical = logicalNoteIdentity(notePath);
+  const logicalTargets = [logical];
+  const targets = [folderPath, expectedFolder];
+  if (selectedPath && selectedPath !== notePath) {
+    // The source receives its identity before the rename, and a failed rename can leave it there.
+    logicalTargets.push(logicalNoteIdentity(selectedPath));
+    targets.push(deriveExternalFolderPath(selectedPath, scan.externalRoot));
+  }
   for (const entry of scan.notes) {
     if (entry.relativePath === selectedPath) {
       continue;
     }
     let target: string;
+    let candidate: string;
     try {
+      candidate = logicalNoteIdentity(entry.relativePath);
       target = deriveExternalFolderPath(entry.relativePath, scan.externalRoot);
     } catch {
       continue;
     }
-    if (targets.some((candidate) => pathsOverlap(target, candidate))) {
-      if (entry.hasExnf) {
-        throw new Error(`Identified or invalid note reserves this branch: ${entry.relativePath}`);
-      }
-      if (normalizePathForIdentity(target).startsWith(normalizePathForIdentity(folderPath) + path.sep)) {
-        descendants.push(entry.relativePath);
-      }
+    if (entry.hasExnf && (targets.some((other) => pathsOverlap(target, other)) || logicalTargets.some((other) => pathsOverlap(candidate, other)))) {
+      throw new Error(`Identified or invalid note reserves this branch: ${entry.relativePath}`);
+    }
+    if (
+      normalizePathForIdentity(target).startsWith(normalizePathForIdentity(folderPath) + path.sep)
+      || candidate.startsWith(logical + path.sep)
+    ) {
+      descendants.push(entry.relativePath);
     }
   }
   return descendants;

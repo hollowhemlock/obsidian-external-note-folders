@@ -10,6 +10,7 @@ import {
   buildGroupAdoptionPlan,
   pathsOverlap
 } from './groupAdoption.ts';
+import { overlappingNotePaths } from './identifiedNoteTargets.ts';
 import { buildLeafReport } from './leafReport.ts';
 import { assertDistinctBindingPaths } from './notePathConflict.ts';
 import {
@@ -37,21 +38,9 @@ export function buildExternalRepair(
   if (scan.markers.some((marker) => marker.folderPath !== folder && pathsOverlap(marker.folderPath, target))) {
     throw new Error('Destination overlaps another marker.');
   }
-  for (const note of scan.notes) {
-    if (note.relativePath === binding.note) {
-      // The selected note owns the destination.
-      continue;
-    }
-    let expected: string;
-    try {
-      expected = deriveExternalFolderPath(note.relativePath, scan.externalRoot);
-    } catch {
-      // Unsupported note paths cannot reserve a derived external destination.
-      continue;
-    }
-    if (note.hasExnf && pathsOverlap(expected, target)) {
-      throw new Error('Another note reserves the destination branch.');
-    }
+  const owners = scan.notes.filter((note) => note.hasExnf).map((note) => note.relativePath);
+  if (overlappingNotePaths(binding.note, owners, scan.externalRoot).length) {
+    throw new Error('Another note reserves the destination branch.');
   }
   const plan = buildSelectedReconcilePlan(scan.external, binding.note, binding.uuid, sequence);
   const row = plan.rows.find((item) => item.uuid === binding.uuid);

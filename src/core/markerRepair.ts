@@ -2,6 +2,7 @@ import type { ExnfFrontmatterValue } from './frontmatter.ts';
 import type { SetupTargetInspection } from './setupPlan.ts';
 
 import { pathsOverlap } from './groupAdoption.ts';
+import { logicalNoteIdentity } from './identifiedNoteTargets.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity as identity
@@ -63,7 +64,11 @@ export function buildMarkerRepairPlan(input: {
     errors.push('This folder contains another marker identity.');
   }
   for (const folder of input.knownMatches) {
-    errors.push(`This UUID is already present elsewhere: ${folder}`);
+    errors.push(
+      pathsOverlap(folder, context.targetPath)
+        ? `A known ancestor or descendant contains marker evidence: ${folder}`
+        : `This UUID is already present elsewhere: ${folder}`
+    );
   }
   return {
     action: 'create-missing-marker',
@@ -108,6 +113,7 @@ export function markerOwnershipErrors(
     errors.push('The note identity changed or could not be read.');
   }
   const expected = deriveExternalFolderPath(context.notePath, context.externalRootPath);
+  const logical = logicalNoteIdentity(context.notePath);
   for (const note of notes) {
     if (note.notePath === context.notePath) {
       continue;
@@ -123,7 +129,9 @@ export function markerOwnershipErrors(
     }
     if (
       identity(target) === identity(expected)
-      || (note.identity.kind !== 'missing' && (pathsOverlap(target, expected) || pathsOverlap(target, context.targetPath)))
+      || (note.identity.kind !== 'missing' && (
+        pathsOverlap(target, expected) || pathsOverlap(target, context.targetPath) || pathsOverlap(logical, logicalNoteIdentity(note.notePath))
+      ))
     ) {
       errors.push(`Another note reserves this target: ${note.notePath}.`);
     }
