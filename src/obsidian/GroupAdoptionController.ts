@@ -74,6 +74,7 @@ export interface GroupAdoptionHost {
   completed?: (change: VerifiedBindingChange) => Promise<void> | void;
   mutate: (operation: () => Promise<void>) => Promise<void>;
   observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
+  observedMarker?: (root: string, uuid: string, folder: string) => void;
   refresh?: () => Promise<void> | void;
   scans?: ExternalScanCoordinator;
   sequence: () => number;
@@ -402,6 +403,11 @@ export class GroupAdoptionController {
             plan: fresh
           });
           outcome.moved = result.succeeded;
+          for (const entry of result.journal.entries) {
+            if (entry.outcome === 'success') {
+              this.host.observedMarker?.(fresh.externalRootPath, entry.uuid, entry.targetPath);
+            }
+          }
           this.host.changed(folder, binding.note);
           status.setText(
             `${result.succeeded ? 'Move complete.' : 'Move stopped. Inspect source and destination before further action.'} Journal: ${result.journalPath}`
@@ -970,6 +976,10 @@ export class GroupAdoptionController {
       templatePatterns: this.host.settings().templateExcludePatterns ?? [],
       vaultRoot: roots.vault
     });
+    signal?.throwIfAborted();
+    if (checked.snapshot.external.bindings.size) {
+      await this.host.observed?.(checked.snapshot);
+    }
     // The originating Status tab can close or lose sight of a marker after filtering changes.
     const root = checked.snapshot.externalRoot;
     await this.host.assertNoKnownConflict?.(root, folder, uuid);

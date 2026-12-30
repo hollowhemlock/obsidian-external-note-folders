@@ -78,6 +78,20 @@ export class FolderLocations {
     }
   }
 
+  public observedMarkers(root: string, markers: readonly { folderPath: string; uuid: string }[]): void {
+    if (!markers.length || !path.isAbsolute(root)) {
+      return;
+    }
+    const entries = this.entries(root);
+    let changed = false;
+    for (const { folderPath, uuid } of markers) {
+      changed = this.add(entries, root, uuid, folderPath) || changed;
+    }
+    if (changed) {
+      this.save(root);
+    }
+  }
+
   private add(entries: Map<string, Set<string>>, root: string, uuid: string, folder: string): boolean {
     if (!isCanonicalUuid(uuid) || !path.isAbsolute(folder) || folder.includes('\0')) {
       return false;

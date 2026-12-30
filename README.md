@@ -240,7 +240,10 @@ your notes, markers and files unchanged.
   can inspect each verified folder without saving a preference. If a known
   copy becomes unreadable, it stays visible as unchecked and no copy opens
   automatically. A marker at the external root counts as conflict evidence.
-  Resolve the conflict before repairing a binding.
+  Resolve the conflict before repairing a binding. EXNF remembers verified
+  markers from completed checks and writes, including a rejected preview.
+  If you rename a note after Setup, Open can find the original folder without
+  another scan. Repair checks remembered copies before creating a marker.
 
 When a UUID cannot be located, Open asks before searching the external root.
 A malformed marker or an unchecked remembered copy still allows a search

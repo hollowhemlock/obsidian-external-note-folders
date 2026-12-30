@@ -392,6 +392,79 @@ describe('setup command safety', () => {
     expect((await repair.check(context)).errors).toEqual([]);
   });
 
+  it.each(['setup', 'bulk', 'repair'] as const)('remembers %s output before a rename can duplicate its marker', async (source) => {
+    const f = await createFixture();
+    const root = await realpath(f.root);
+    const original = path.join(root, 'Alpha');
+    f.plugin.app.vault.adapter.list = async (): Promise<{ files: string[]; folders: string[] }> => ({ files: [f.file.path], folders: [] });
+    const repair = f.commands.markerRepairs();
+    const context = {
+      externalRootPath: root,
+      ignorePatterns: [],
+      knownFolders: [],
+      notePath: f.file.path,
+      targetPath: original,
+      templatePatterns: [],
+      uuid: UUID
+    };
+    if (source === 'setup') {
+      await rm(original, { recursive: true });
+      await f.commands.runSetupExecuteCommand(await f.commands.buildSetupPlanForFile(f.file));
+    } else if (source === 'bulk') {
+      const row = { externalFolder: 'Alpha', folderPath: original, kind: 'adopt' as const, notePath: f.file.path };
+      const operations = f.commands.buildAdoptionExecutionOperations(root);
+      await operations.writeMarker(row, UUID);
+      await operations.assertMarkerMatches(row, UUID);
+      await operations.writeNoteUuid(row, UUID);
+    } else {
+      f.frontmatter['exnf'] = UUID;
+      await repair.execute(await repair.check(context));
+    }
+    const uuid = String(f.frontmatter['exnf']);
+    expect(await readdir(original)).toEqual([`${uuid}.exnf`]);
+    Object.assign(f.file, { path: 'Beta.md' });
+    const targetPath = path.join(root, 'Beta');
+    await mkdir(targetPath);
+    const plan = await repair.check({ ...context, notePath: f.file.path, targetPath, uuid });
+    expect(plan.knownMatches).toEqual([original]);
+    await expect(repair.execute(plan)).rejects.toThrow(original);
+    expect(await readdir(targetPath)).toEqual([]);
+    expect(scanExternalRoot).not.toHaveBeenCalled();
+  });
+
+  it.each(['target', 'descendant'])('keeps the %s UUID from a rejected Setup for the next repair', async (where) => {
+    const f = await createFixture();
+    const external = await realpath(f.root);
+    const copy = where === 'target' ? path.join(external, 'Alpha') : path.join(external, 'Alpha', 'Archive');
+    await mkdir(copy, { recursive: true });
+    await writeFile(path.join(copy, `${UUID}.exnf`), '');
+    const targetPath = path.join(external, 'Beta');
+    await mkdir(targetPath);
+    if (where === 'target') {
+      const first = path.join(external, 'First');
+      await mkdir(first);
+      await writeFile(path.join(first, `${UUID}.exnf`), '');
+      f.commands.locations.checked(external, UUID, first, true);
+    }
+    expect((await f.commands.buildSetupPlanForFile(f.file)).action).toBe('block');
+    expect(scanExternalRoot).not.toHaveBeenCalled();
+    Object.assign(f.file, { path: 'Beta.md' });
+    Object.assign(f.frontmatter, { exnf: UUID });
+    f.plugin.app.vault.adapter.list = async (): Promise<{ files: string[]; folders: string[] }> => ({ files: [f.file.path], folders: [] });
+    const plan = await f.commands.markerRepairs().check({
+      externalRootPath: external,
+      ignorePatterns: [],
+      knownFolders: [],
+      notePath: f.file.path,
+      targetPath,
+      templatePatterns: [],
+      uuid: UUID
+    });
+    expect(plan.knownMatches).toContain(copy);
+    expect(plan.errors.join(' ')).toContain(copy);
+    expect(await readdir(targetPath)).toEqual([]);
+  });
+
   it('does not restore an imported UUID when a known copy is excluded from the next scan', async () => {
     const f = await createFixture();
     await writeFile(f.markerPath, '');
@@ -468,6 +541,7 @@ describe('setup command safety', () => {
     expect(fixture.frontmatter['exnf']).toBe(UUID);
     expect(await readdir(fixture.targetPath)).toEqual([`${UUID}.exnf`]);
     expect(fixture.writeNote).toHaveBeenCalledTimes(2);
+    expect(fixture.commands.locations.known(await realpath(fixture.root), UUID)).toEqual([await realpath(fixture.targetPath)]);
   });
 
   it('rejects setup and recovery for notes excluded by template patterns', async () => {

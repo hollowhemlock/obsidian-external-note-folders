@@ -59,8 +59,10 @@ whether exact-name candidate folders were available for adoption.
    evidence or conflicting legacy markers prevent automatic opening. Multiple
    known folders for one UUID require explicit inspection, even when one is
    expected. Keep unchecked locations visible and allow explicit inspection
-   of the verified copies. Retain observations from completed Status and
-   adoption scans, even when the proposed repair is rejected. Resolve aliases
+   of the verified copies. Retain positive observations from completed
+   inspections, including rejected scoped previews, verified writes and
+   uncancelled Status scans whose report was superseded. A cancelled scan
+   contributes no observations. Resolve aliases
    to the same device root. Treat a UUID on the root itself as conflict evidence
    until a fresh check disproves it. Never launch the root as a binding or
    record a preferred copy.

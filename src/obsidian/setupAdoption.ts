@@ -1,5 +1,6 @@
 import type { App } from 'obsidian';
 
+import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type { SetupPlan } from '../core/setupPlan.ts';
 
 import { getExnfFrontmatterValue } from '../core/frontmatter.ts';
@@ -22,6 +23,7 @@ export async function checkSetupAdoption(app: App, input: {
   knownMarkerPaths: readonly string[];
   mutationSequence: number;
   notePath: string;
+  observed?: (snapshot: AuditSnapshot) => void;
   resume?: boolean;
   sourceContent?: string;
   templatePatterns: readonly string[];
@@ -30,6 +32,7 @@ export async function checkSetupAdoption(app: App, input: {
 }): Promise<SetupPlan> {
   const target = deriveExternalFolderPath(input.notePath, input.externalRoot);
   const { inspectionPolicy, snapshot } = await inspectAdoption({ ...input, targets: [target] });
+  input.observed?.(snapshot);
   const content = await app.vault.adapter.read(input.notePath);
   const source = input.sourceContent ?? content;
   const identity = getExnfFrontmatterValue(readRepairFrontmatter(content));

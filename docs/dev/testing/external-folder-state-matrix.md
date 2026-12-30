@@ -451,6 +451,10 @@ now reflected in the coverage ledger.
 | Unrelated invalid parsed UUID or ordinary descendant note | Does not independently block | Core/controller regressions |
 | Required read/parse/enumeration failure or unsafe known location | Block without writes | Controller regressions |
 | Git policy or omission scope changes after preview | Re-preview required; tracked markers remain conflicts | Controller regressions |
+| Setup, adoption or repair followed by a note rename | Retain the verified folder and block a second marker in the new location | Setup command regressions |
+| Rejected scoped preview reveals another copy | Recheck the observed marker on subsequent repairs | Setup and group controller regressions |
+| Normalized spelling matches a known folder | Verify physical identity before treating it as the target | Marker repair controller |
+| Root marker, unrelated nested marker or copy removed before inspection | Only a freshly verified copy of this UUID below the root can launch | Marker repair controller |
 | Matching marker appears concurrently | Verify and complete without rewriting | Controller regression |
 | Interruption immediately after marker creation | Pending operation survives restart; original identity required; resume verifies output | Controller and journal regressions |
 | Completed repair, refresh succeeds | Green observed binding; filters/selection retained | Sandbox UI |
@@ -484,7 +488,7 @@ now reflected in the coverage ledger.
 | Unreadable, skipped, or absent evidence | Retain known evidence unless a successful check establishes replacement or absence | Evidence merge regressions |
 | Export dialog open during completion | Export uses one pinned revision; forensic exports use original scan | Session |
 | Duplicate, obsolete, disposed, or incompatible update | Do not republish or overwrite current report | Session |
-| Full scan overlapping adoption | Retain newer verified evidence; disclose superseded scan | Session |
+| Full scan overlapping adoption | Retain newer verified evidence and positive marker observations from completed scans. Discard cancelled work. | Session |
 | Verified adoption, then Open | Recheck the adopted path and compare any other verified copies without a rescan | Plugin |
 | Deferred refresh with changed roots or exclusions | Keep the report stale and require manual refresh | Session |
 | Move blocked before rename | Allow resume after the conflict clears. Require inspection if rename was attempted. | Controller |

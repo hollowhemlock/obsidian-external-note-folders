@@ -157,6 +157,9 @@ export class AuditSession {
       this.scanStatus('Analyzing leaf folders…', true);
       const model = await this.host.analyze(snapshot, controller.signal);
       controller.signal.throwIfAborted();
+      // A superseded report can still reveal a second copy. Only completed, uncancelled reads count.
+      await this.host.observed?.(snapshot);
+      controller.signal.throwIfAborted();
       const after = this.host.mutationState();
       model.mutationWarning = mutationOverlaps(before, after);
       if (this.scanSuperseded(startedRevision, model)) {
@@ -180,7 +183,6 @@ export class AuditSession {
       this.mutationRevision = after.sequence;
       this.completed.clear();
       this.setFailure(null);
-      await this.host.observed?.(snapshot);
       this.host.status(
         scanProblemSummary(snapshot.issues)
           ? 'Scan complete with warnings. See Scan details for scan problems.'

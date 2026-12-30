@@ -43,6 +43,7 @@ export interface SetupTargetInspection {
   externalRootPath: string;
   ignoredDirectories: string[];
   legacyMarkerPaths: string[];
+  observedMarkers?: { folderPath: string; uuid: string }[];
   omissions?: import('./markerRepair.ts').MarkerRepairOmission[];
   skippedDirectories: string[];
   targetIgnored: boolean;

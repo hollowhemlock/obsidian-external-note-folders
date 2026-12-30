@@ -395,6 +395,32 @@ describe('audit tab session', () => {
     expect(session.failure?.affectedPath).toBe(snapshot.externalRoot);
   });
 
+  it('keeps positive evidence from a superseded rescan without publishing an obsolete report or cancelled evidence', async () => {
+    const { host, snapshot, state } = fixture();
+    const observed = vi.fn();
+    const session = new AuditSession({ ...host, observed });
+    await session.refresh();
+    const previous = session.model;
+    observed.mockClear();
+    const next = structuredClone(snapshot);
+    const uuid = 'd03a808c-92b4-47be-825a-13fa489a11dc';
+    next.external.bindings.set(uuid, 'Alpha');
+    next.external.duplicatePaths.set(uuid, ['Alpha', 'Copy']);
+    host.scan.mockImplementationOnce(async () => {
+      state.activity++;
+      return next;
+    });
+    await session.refresh('unfiltered');
+    expect(session.model).toBe(previous);
+    expect(observed).toHaveBeenCalledExactlyOnceWith(next);
+    host.scan.mockImplementationOnce(async () => {
+      session.cancel();
+      return next;
+    });
+    await session.refresh();
+    expect(observed).toHaveBeenCalledOnce();
+  });
+
   it('warns when mutation activity overlaps even if the sequence is unchanged', async () => {
     const { host, session, snapshot, state } = fixture();
 

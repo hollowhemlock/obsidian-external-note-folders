@@ -314,6 +314,7 @@ export class LeafReportTab extends ItemView {
       templatePatterns: this.options.templatePatterns?.() ?? [],
       vaultRoot: previous.vaultRoot
     });
+    await this.options.observed?.(evidence);
     await this.session?.applyVerified({ ...previous, evidence, verifiedAt: evidence.finishedAt });
     this.retryChange = undefined;
     this.retryButton?.remove();

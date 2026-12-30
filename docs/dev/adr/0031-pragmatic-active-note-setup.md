@@ -77,7 +77,11 @@ Ordinary descendant notes without UUIDs do not reserve the identified parent's
 binding. Recheck known copies of the UUID and known ancestor or descendant
 markers of any UUID, including locations now excluded from discovery.
 Missing evidence from a filtered scan cannot clear a known conflict.
-Scoped checks do not establish exhaustive uniqueness.
+Compare physical directories before dismissing a spelling variant as an alias.
+A known location with malformed evidence remains unresolved. A conflict can
+block creation without being a launch destination. Offer inspection only for
+a verified copy of the requested UUID below the root and check it again on
+click. Scoped checks do not establish exhaustive uniqueness.
 
 The pure repair plan captures identity, root, target, policy, omissions, known
 locations, and mutation sequence. Confirmation permits exclusive marker creation

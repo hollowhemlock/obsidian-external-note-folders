@@ -19,7 +19,10 @@ import {
   assertPathIsWithinRoot,
   normalizePathForIdentity as identity
 } from '../core/pathPolicy.ts';
-import { resolveExternalRootPath } from './boundExternalFolder.ts';
+import {
+  navigationDirectoryId,
+  resolveExternalRootPath
+} from './boundExternalFolder.ts';
 import { GitStatusIgnore } from './gitStatusIgnore.ts';
 import { inspectSetupTarget } from './setupTarget.ts';
 
@@ -34,11 +37,15 @@ export async function findKnownMarkerConflicts(
   const conflicts: string[] = [];
   for (const folder of [...new Set(folders)].sort()) {
     signal?.throwIfAborted();
-    if (identity(folder) === identity(target)) {
+    if (folder === target) {
       continue;
     }
     const overlaps = identity(folder) === identity(root) || pathsOverlap(folder, target);
     if (await knownMarkerMatches(root, folder, overlaps ? undefined : uuid)) {
+      // Normalized spelling cannot prove that two physical directories are aliases.
+      if (identity(folder) === identity(target) && await sameDirectory(folder, target)) {
+        continue;
+      }
       conflicts.push(folder);
     }
   }
@@ -103,7 +110,7 @@ function isMissing(error: unknown): boolean {
 }
 
 async function knownMarkerMatches(root: string, folder: string, uuid: string | undefined): Promise<boolean> {
-  if (identity(folder) !== identity(root)) {
+  if (folder !== root) {
     assertPathIsWithinRoot(root, folder);
   }
   let current = root;
@@ -124,8 +131,8 @@ async function knownMarkerMatches(root: string, folder: string, uuid: string | u
       let marker;
       try {
         marker = classifyExnfMarkerFileName(entry.name);
-      } catch {
-        continue;
+      } catch (error: unknown) {
+        throw new Error(`Known marker cannot be checked: ${path.join(folder, entry.name)}`, { cause: error });
       }
       if (marker.kind === 'not-marker') {
         continue;
@@ -139,7 +146,9 @@ async function knownMarkerMatches(root: string, folder: string, uuid: string | u
         const content = await readFile(path.join(folder, entry.name), 'utf8');
         try {
           matches ||= parseLegacyExnfMarkerFile(entry.name, content).uuid === uuid;
-        } catch { /* Parsed malformed identity is not a matching UUID. */ }
+        } catch (error: unknown) {
+          throw new Error(`Known marker cannot be checked: ${path.join(folder, entry.name)}`, { cause: error });
+        }
       }
     }
     return matches;
@@ -152,6 +161,17 @@ async function knownMarkerMatches(root: string, folder: string, uuid: string | u
           return false;
         }
       }
+    }
+    throw error;
+  }
+}
+
+async function sameDirectory(folder: string, target: string): Promise<boolean> {
+  try {
+    return await navigationDirectoryId(folder) === await navigationDirectoryId(target);
+  } catch (error: unknown) {
+    if (isMissing(error)) {
+      return false;
     }
     throw error;
   }

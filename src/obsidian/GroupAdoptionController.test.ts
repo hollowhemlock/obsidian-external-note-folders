@@ -418,6 +418,17 @@ describe('folder adoption controller recovery', () => {
     expect(await readFile(f.absolute('Group.md'), 'utf8')).toBe('Other');
   });
 
+  it('retains markers from a rejected scoped preview without a full scan', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const child = path.join(f.folder, 'Archive');
+    await mkdir(child);
+    await writeFile(path.join(child, `${uuid}.exnf`), '');
+    await expect(f.controller.preview(f.folder, null, false, new AbortController().signal)).rejects.toThrow('Conflicting marker');
+    expect(f.observed).toHaveBeenCalledOnce();
+    expect(f.observed.mock.calls[0]?.[0].external.bindings.get(uuid)).toBe(child);
+  });
+
   it('publishes duplicate marker sightings even when a repair or adoption preview is rejected', async () => {
     const f = await fixture();
     const uuid = '11111111-1111-4111-8111-111111111111';

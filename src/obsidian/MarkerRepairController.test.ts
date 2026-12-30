@@ -34,7 +34,26 @@ vi.mock('../storage/boundExternalFolder.ts', async (original) => {
   const actual = await original<typeof import('../storage/boundExternalFolder.ts')>();
   return { ...actual, writeExpectedMarkerIfMissingOrMatching: vi.fn(actual.writeExpectedMarkerIfMissingOrMatching) };
 });
-vi.mock('obsidian', async (original) => ({ ...await original<object>(), parseYaml: (await import('yaml')).parse }));
+const buttons: { onclick?: () => void; text: string }[] = [];
+const message = vi.fn();
+vi.mock('obsidian', async (original) => ({
+  ...await original<object>(),
+  Modal: class {
+    public readonly contentEl = {
+      createEl: (tag: string, { text }: { text: string } = { text: '' }): object => {
+        const element = { createEl: this.contentEl.createEl, setText: message, text };
+        if (tag === 'button') {
+          buttons.push(element);
+        }
+        return element;
+      }
+    };
+
+    public readonly open = vi.fn();
+    public readonly titleEl = { setText: vi.fn() };
+  },
+  parseYaml: (await import('yaml')).parse
+}));
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) {
@@ -181,6 +200,67 @@ describe('shared marker repair service', () => {
     await writeFile(path.join(other, '.exnf'), uuid);
     expect((await f.controller.check(f.context)).knownMatches).toEqual([other]);
   });
+  it('offers inspection only for verified copies and checks again on click', async () => {
+    const f = await fixture();
+    buttons.length = 0;
+    message.mockClear();
+    const copy = path.join(f.external, 'Archive');
+    const child = path.join(f.target, 'Child');
+    const other = '223e4567-e89b-42d3-a456-426614174000';
+    await mkdir(child);
+    await mkdir(copy);
+    await writeFile(path.join(child, `${other}.exnf`), '');
+    await writeFile(path.join(f.external, `${uuid}.exnf`), '');
+    const marker = path.join(copy, `${uuid}.exnf`);
+    await writeFile(marker, '');
+    const open = vi.spyOn(f.host, 'openFolder');
+    await f.controller.preview(f.context.notePath, f.target, [f.external, child, copy]);
+    const actions = buttons.filter((button) => button.text.startsWith('Inspect'));
+    expect(actions).toHaveLength(1);
+    actions[0]!.onclick?.();
+    await vi.waitFor(() => {
+      expect(open).toHaveBeenCalledExactlyOnceWith(copy);
+    });
+    await rm(marker);
+    actions[0]!.onclick?.();
+    await vi.waitFor(() => {
+      expect(message).toHaveBeenLastCalledWith(expect.stringContaining('changed'));
+    });
+    expect(open).toHaveBeenCalledOnce();
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+  });
+
+  it('rechecks physically distinct folders even when their Unicode spelling normalizes to the same target', async () => {
+    const f = await fixture();
+    const name = 'Caf\u00e9';
+    const notePath = `${name}.md`;
+    const targetPath = path.join(f.external, name);
+    const other = targetPath.normalize('NFD');
+    await mkdir(targetPath);
+    await mkdir(other, { recursive: true });
+    await writeFile(path.join(other, `${uuid}.exnf`), '');
+    await rm(path.join(f.vault, f.context.notePath));
+    await writeFile(path.join(f.vault, notePath), f.content);
+    const plan = await f.controller.check({ ...f.context, knownFolders: [other], notePath, targetPath });
+    if ((await readdir(targetPath)).length) {
+      expect(plan.knownMatches).toEqual([]);
+      expect(plan.markerPresent).toBe(true);
+    } else {
+      expect(plan.knownMatches).toEqual([other]);
+      await expect(f.controller.execute(plan)).rejects.toThrow(other);
+      expect(await readdir(targetPath)).toEqual([]);
+    }
+  });
+
+  it('blocks a formerly known legacy marker that can no longer be parsed', async () => {
+    const f = await fixture();
+    const folder = path.join(f.external, 'Old');
+    await mkdir(folder);
+    await writeFile(path.join(folder, '.exnf'), 'broken');
+    await expect(f.controller.check({ ...f.context, knownFolders: [folder] })).rejects.toThrow(folder);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+  });
+
   it('accepts a concurrently created matching marker without rewriting its opaque contents', async () => {
     const f = await fixture();
     const plan = await f.controller.check(f.context);
