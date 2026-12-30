@@ -286,6 +286,34 @@ describe('Open external folder', () => {
     expect(f.write).not.toHaveBeenCalled();
     expect(f.scan).not.toHaveBeenCalled();
   });
+  it('shows both known copies and the owning note when opening an unbound path', async () => {
+    const source = 'Software.md';
+    const f = await fixture(source);
+    const folder = await f.mark('Software');
+    const backup = await f.mark('Backup');
+    f.host.locations.observed(await scanExternalRoot(f.root));
+    f.scan.mockClear();
+
+    await f.nav.open(source);
+    const [title, message, rows] = f.compare.mock.calls[0]!;
+    expect(title).toBe('Duplicate folder identifier');
+    expect(message).toContain(owner);
+    expect(rows.flatMap((row) => row.actions.map((action) => action.label))).toContain(`Open ${owner}`);
+    expect(f.host.open).not.toHaveBeenCalled();
+    for (const copy of [folder, backup]) {
+      const row = rows.find((item) => item.text === copy)!;
+      expect(row.actions[0]?.label).toBe('Inspect');
+      await row.actions[0]!.run();
+    }
+    expect(f.host.open.mock.calls).toEqual([[folder], [backup]]);
+    await f.nav.open(source);
+    expect(f.compare).toHaveBeenCalledTimes(2);
+    expect(f.host.open).toHaveBeenCalledTimes(2);
+    await rm(path.join(backup, `${uuid}.exnf`));
+    await expect(rows.find((row) => row.text === backup)!.actions[0]!.run()).rejects.toThrow('Marker changed');
+    expect(f.scan).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+  });
   it('offers a delayed unbound folder and rechecks its marker before opening', async () => {
     const source = 'Software.md';
     const f = await fixture(source);
@@ -814,7 +842,7 @@ describe('Open external folder', () => {
       assertNoPending: vi.fn(),
       changed: vi.fn(),
       journalRoot: (): string => path.join(f.root, 'journals'),
-      knownFolders: (id, root, target): string[] => locations.knownForWrite(root, id, target),
+      markerObservations: (id, root, target): Map<string, number> => locations.observationsForWrite(root, id, target),
       mutate: async (operation): Promise<void> => operation(),
       openFolder: f.host.open,
       refresh: vi.fn(),

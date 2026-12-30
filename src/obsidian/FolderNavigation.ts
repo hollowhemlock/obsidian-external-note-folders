@@ -220,6 +220,33 @@ export class FolderNavigation {
     });
   }
 
+  private compareLocations(select: Selection, matches: FolderCheck[], binding?: { recheck: () => Promise<void>; row: NavigationRow }): void {
+    this.review(select, `Several locations for ${select.source}`, () => {
+      const incomplete = matches.some((item) => 'unchecked' in item);
+      const explanation = incomplete
+        ? `Some locations for ${select.owner.notePath} could not be checked. Only verified copies can be inspected.`
+        : `Several folders contain the identifier for ${select.owner.notePath}. Inspect any copy. No choice will be saved.`;
+      const rows: NavigationRow[] = binding ? [binding.row] : [];
+      for (const item of matches) {
+        if ('unchecked' in item) {
+          rows.push({ actions: [], text: `Unchecked: ${item.folder} · ${item.unchecked}` });
+          continue;
+        }
+        const run = async (): Promise<void> => {
+          await binding?.recheck();
+          await this.inspect(select, item.folder);
+        };
+        rows.push({ actions: [{ label: 'Inspect', run }], text: item.folder });
+      }
+      const [match] = matches;
+      this.host.ui.compare(
+        incomplete ? 'Unchecked folder locations' : 'Duplicate folder identifier',
+        explanation + (match && !('unchecked' in match) ? match.warning ?? '' : ''),
+        rows
+      );
+    });
+  }
+
   private async follow(select: Selection, ready?: () => void): Promise<void> {
     const { owner, root } = select;
     if (!ready) {
@@ -358,21 +385,7 @@ export class FolderNavigation {
     if (matches.length > 1) {
       await this.validate(select);
       this.verifyKnown(select, matches);
-      this.review(select, `Several locations for ${select.source}`, () => {
-        const incomplete = matches.some((item) => 'unchecked' in item);
-        const explanation = incomplete
-          ? `Some locations for ${select.owner.notePath} could not be checked. Only verified copies can be inspected.`
-          : `Several folders contain the identifier for ${select.owner.notePath}. Inspect any copy. No choice will be saved.`;
-        this.host.ui.compare(
-          incomplete ? 'Unchecked folder locations' : 'Duplicate folder identifier',
-          explanation + ('unchecked' in match ? '' : match.warning ?? ''),
-          matches.map((item) =>
-            'unchecked' in item
-              ? { actions: [], text: `Unchecked: ${item.folder} · ${item.unchecked}` }
-              : { actions: [{ label: 'Inspect', run: async (): Promise<void> => this.inspect(select, item.folder) }], text: item.folder }
-          )
-        );
-      });
+      this.compareLocations(select, matches);
       return;
     }
     if ('unchecked' in match) {
@@ -545,7 +558,10 @@ export class FolderNavigation {
     if (!owner || owners.length !== 1) {
       throw new Error(`Cannot verify a unique owning note for ${folder}. Review External folder status.`);
     }
+    const select = { ...request, owner: { notePath: owner, uuid } };
+    const matches = await this.matches(select, folder, []);
     await this.validate(request);
+    this.verifyKnown(select, matches);
     const openNote = this.host.ui.noteAction(owner);
     const recheck = async (): Promise<void> => {
       const freshOwners = await findMarkerOwners(this.app, uuid, this.host.settings().templateExcludePatterns);
@@ -556,6 +572,18 @@ export class FolderNavigation {
       }
       this.live();
     };
+    const noteAction = {
+      label: openNote.label,
+      run: async (): Promise<void> => {
+        await recheck();
+        await openNote.run();
+      }
+    };
+    const message = `${folder} is already bound to ${owner}. ${source} has no binding.`;
+    if (matches.length > 1) {
+      this.compareLocations(select, matches, { recheck, row: { actions: [noteAction], text: message } });
+      return;
+    }
     const rows: NavigationRow[] = [
       {
         actions: [{
@@ -564,18 +592,12 @@ export class FolderNavigation {
             await recheck();
             await this.host.open(folder);
           }
-        }, {
-          label: openNote.label,
-          run: async (): Promise<void> => {
-            await recheck();
-            await openNote.run();
-          }
-        }],
+        }, noteAction],
         text: folder
       }
     ];
     this.review(request, `Folder already bound for ${source}`, () => {
-      this.host.ui.compare('Folder already bound', `${folder} is already bound to ${owner}. ${source} has no binding.`, rows, false);
+      this.host.ui.compare('Folder already bound', message, rows, false);
     });
   }
 

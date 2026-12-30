@@ -7,6 +7,7 @@ import {
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   realpath,
   rm,
   writeFile
@@ -102,6 +103,31 @@ describe('reconcile location checks', () => {
       expect(await readdir(path.join(root, 'Beta'))).toEqual([`${beta}.exnf`]);
     }
   );
+
+  it('journals a vault read failure during a move check and stops before the next move (ADR-0011)', async () => {
+    const notes = new Map([['Alpha.md', alpha], ['Beta.md', beta]]);
+    const { commands, plugin, root } = await prepareMoves(roots, notes);
+    await commands.runReconcileCommand();
+    const plan = preview.mock.calls[0]![0];
+    expect(plan.rows.map((row) => row.kind)).toEqual(['move', 'move']);
+    const failure = new Error('EIO: vault read failed');
+    commands.withProgressModal = async <T>(title: string, _description: string, operation: () => Promise<T>): Promise<T> => {
+      if (title === 'Reconcile execution started') {
+        vi.spyOn(plugin.app.vault.adapter, 'read').mockRejectedValueOnce(failure);
+      }
+      return operation();
+    };
+
+    await commands.runReconcileExecuteCommand(plan);
+    const vault = path.dirname(root);
+    const journals = (await readdir(vault, { recursive: true })).filter((file) => file.endsWith('.json'));
+    expect(journals).toHaveLength(1);
+    expect(JSON.parse(await readFile(path.join(vault, journals[0]!), 'utf8'))).toMatchObject({
+      entries: [{ message: failure.message, notePath: 'Alpha.md', outcome: 'failure' }]
+    });
+    expect(await readdir(path.join(root, 'Archive', 'Alpha'))).toEqual([`${alpha}.exnf`]);
+    expect(await readdir(path.join(root, 'Archive', 'Beta'))).toEqual([`${beta}.exnf`]);
+  });
 
   it('keeps the source intact when a destination ancestor has a marker-shaped directory (ADR-0022)', async () => {
     const notes = new Map([['Beta.md', beta], ['Projects/Alpha.md', alpha]]);

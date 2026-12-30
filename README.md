@@ -249,7 +249,8 @@ your notes, markers and files unchanged.
   Competing paths and warnings are always explained.
 - **Unbound note with no enclosing binding.** `Software.md` can open an unmarked
   `Software/` directly. If the folder belongs to another note, choose to open
-  the folder or that note, or cancel. A missing directory stays missing.
+  the folder or that note, or cancel. If EXNF knows of other copies, you can
+  inspect each verified copy. A missing directory stays missing.
 - **Competing owners or locations.** Compare the notes and verified paths, including
   differently named notes that resolve to the same folder. You
   can inspect each verified folder without saving a preference. If a known
@@ -584,10 +585,12 @@ note reservations, or observed conflicting markers do block it. Ordinary child
 notes without identifiers do not block restoring the parent marker.
 
 Previously discovered locations for this UUID are rechecked before creation.
-A remaining match offers **Inspect existing binding**. Unknown locations outside
-the checked scope may still contain markers; this does not prove exhaustive
-uniqueness. Changes to eligibility or disclosed omission scope require a new
-preview. A matching marker that appears meanwhile is verified, never overwritten.
+If Status rediscovers a copy at a path where the marker was missing, EXNF
+stops before writing and asks you to review the repair again. A remaining
+match offers **Inspect existing binding**. Unknown locations outside the
+checked scope may still contain markers. Changes to eligibility or disclosed
+omission scope require a new preview. EXNF verifies a matching marker that
+appears in the meantime and never overwrites it.
 
 Marker-only repairs use the setup journal's `marker-write → complete` stages,
 never frontmatter writing. **Review pending operation** remains available after

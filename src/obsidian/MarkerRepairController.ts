@@ -44,7 +44,7 @@ export interface MarkerRepairHost {
   assertNoPending: (folder: string, except?: string) => Promise<void>;
   changed: (folder: string, note: null | string) => void;
   journalRoot: () => string;
-  knownFolders: (uuid: string, root: string, target: string) => string[];
+  markerObservations: (uuid: string, root: string, target: string) => ReadonlyMap<string, number>;
   mutate: (operation: () => Promise<void>) => Promise<void>;
   observedMarkers?: ObserveMarkers;
   openFolder: (folder: string) => Promise<void>;
@@ -215,11 +215,13 @@ export class MarkerRepairController {
     if (identity(deriveExternalFolderPath(notePath, externalRootPath)) !== identity(targetPath)) {
       throw new Error('The selected note does not map to this folder.');
     }
+    const observed = this.host.markerObservations(uuid, externalRootPath, targetPath);
+    const folders = new Set([...knownFolders, ...observed.keys()]);
+    folders.delete(targetPath);
     return {
       externalRootPath,
       ignorePatterns: [...settings.externalRootIgnorePatterns],
-      knownFolders: [...new Set([...knownFolders, ...this.host.knownFolders(uuid, externalRootPath, targetPath)])].filter((folder) => folder !== targetPath)
-        .sort(),
+      knownFolders: [...folders].sort(),
       notePath,
       targetPath,
       templatePatterns: [...(settings.templateExcludePatterns ?? [])],
@@ -256,6 +258,8 @@ export class MarkerRepairController {
       createFolder: forbidden,
       writeMarker: async (journal): Promise<void> => {
         this.assertJournal(plan, journal);
+        const observations = (): ReadonlyMap<string, number> => this.host.markerObservations(plan.uuid, plan.externalRootPath, plan.targetPath);
+        const checked = observations();
         const fresh = await this.revalidate(plan, signal);
         const selected = await readMarkerRepairNote(this.app, plan.notePath);
         if (selected.identity.kind !== 'valid' || selected.identity.uuid !== plan.uuid) {
@@ -268,12 +272,11 @@ export class MarkerRepairController {
             await writeExpectedMarkerIfMissingOrMatching({
               beforeWrite: () => {
                 signal?.throwIfAborted();
-                // Status can discover another copy during the final note and directory checks.
-                const checked = new Set(fresh.repairContext.knownFolders);
-                const known = this.host.knownFolders(plan.uuid, plan.externalRootPath, plan.targetPath);
-                const unchecked = known.find((folder) => folder !== plan.targetPath && !checked.has(folder));
-                if (unchecked) {
-                  throw new Error(`New marker location discovered: ${unchecked}. Preview again.`);
+                // Status may report a new copy or rediscover one we just checked as missing.
+                for (const [folder, observation] of observations()) {
+                  if (folder !== plan.targetPath && checked.get(folder) !== observation) {
+                    throw new Error(`Marker location changed: ${folder}. Preview again.`);
+                  }
                 }
               },
               externalRootPath: plan.externalRootPath,

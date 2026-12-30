@@ -231,6 +231,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V2 + enclosing V3 | Verify and open the owner folder in either layout. Always explain a competing child directory. |
 | Inherited Open with routine notices disabled | Compare physical directories. Explain a distinct child even when its spelling normalizes to the opened path. |
 | V2 + no owner | Open a matching unmarked directory. An identified directory requires a choice of folder or verified owner. No search or binding. |
+| V2 + no owner, matching directory has a known duplicate UUID | Offer the owning note and inspection of each verified copy without searching or saving a preference. |
 | V2 + V12 | Compare notes and their UUID locations. A choice applies once. Block repairs. |
 | V3 + V15 | Recheck device-local hints. Ask before searching unless automatic search is enabled. |
 | Competing notes in Status | Offer only verified folders below the root. Recheck the original root, current owner and UUID on inspection. |
@@ -361,6 +362,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V7/V8 | Duplicate vault UUID error |
 | G7 unrelated | Warning; plan still builds |
 | Target parent missing | Move creates parent if policy supports, otherwise conflict |
+| A vault read fails during the per-move ownership check | Journal the failed move and stop before the next row. |
 | Target parent unreadable | Execution failure with journal |
 | Move destination appears after dry-run | Preflight/execute conflict |
 | Move source disappears after dry-run | Execution failure; journal |
@@ -476,7 +478,7 @@ now reflected in the coverage ledger.
 | Setup, adoption or repair followed by a note rename | Retain the verified folder and block a second marker in the new location | Setup command regressions |
 | Rejected scoped preview reveals another copy | Recheck the observed marker on subsequent repairs | Setup and group controller regressions |
 | Checking a known copy reveals a second UUID | Remember both UUIDs so repair of the second note cannot create a duplicate. | Marker repair controller |
-| Status reports a new location during final validation | Require a new review before writing the marker. | Status and marker repair controller |
+| Status reports a new location or rediscovers a missing copy at a cached path during final validation | Require a new review before writing the marker. | Status and marker repair controller |
 | Normalized spelling matches a known folder | Verify physical identity before treating it as the target | Marker repair controller |
 | Status selects a different Unicode spelling or the directory is replaced after preview | Require the selected and derived paths to identify the same directory through the final write | Status and marker repair controller |
 | Root marker, unrelated nested marker or copy removed before inspection | Only a freshly verified copy of this UUID below the root can launch | Marker repair controller |

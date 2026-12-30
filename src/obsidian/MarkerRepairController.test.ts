@@ -121,7 +121,7 @@ async function fixture(): Promise<Fixture> {
     assertNoPending: async () => undefined,
     changed,
     journalRoot: () => journalRoot,
-    knownFolders: () => [],
+    markerObservations: () => new Map(),
     mutate: async (operation) => operation(),
     openFolder: async () => undefined,
     refresh: async () => undefined,
@@ -158,7 +158,7 @@ async function fixture(): Promise<Fixture> {
 }
 function trackLocations(f: Fixture): FolderLocations {
   const locations = new FolderLocations(f.app);
-  f.host.knownFolders = (id, root, target): string[] => locations.knownForWrite(root, id, target);
+  f.host.markerObservations = (id, root, target): Map<string, number> => locations.observationsForWrite(root, id, target);
   f.host.observedMarkers = (root, markers): void => {
     locations.observedMarkers(root, markers);
   };
@@ -249,6 +249,30 @@ describe('shared marker repair service', () => {
     await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow(archive);
     expect(validate).toHaveBeenCalledTimes(2);
     expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+    expect(await readFile(path.join(f.vault, f.context.notePath), 'utf8')).toBe(f.content);
+  });
+  it('stops marker creation when Status rediscovers a copy at a previously checked location', async () => {
+    const f = await fixture();
+    const locations = trackLocations(f);
+    const archive = path.join(f.external, 'Archive');
+    const marker = path.join(archive, `${uuid}.exnf`);
+    const saved = path.join(archive, 'saved');
+    await mkdir(archive);
+    await writeFile(marker, 'original');
+    locations.observed((await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'filtered' })).external);
+    await rename(marker, saved);
+    const plan = await f.controller.check(f.context);
+    expect(plan.errors).toEqual([]);
+    expect(plan.repairContext.knownFolders).toContain(archive);
+
+    const validate = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      await rename(saved, marker);
+      locations.observed((await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'filtered' })).external);
+    });
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow(archive);
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+    expect(await readFile(marker, 'utf8')).toBe('original');
     expect(await readFile(path.join(f.vault, f.context.notePath), 'utf8')).toBe(f.content);
   });
   it('offers inspection only for verified copies and checks again on click', async () => {

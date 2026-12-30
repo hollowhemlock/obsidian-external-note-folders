@@ -12,9 +12,12 @@ import { pathsOverlap } from '../core/groupAdoption.ts';
 import { PathBranches } from '../core/pathBranches.ts';
 import { isCanonicalUuid } from '../core/uuid.ts';
 
+type LocationsByUuid = Map<string, Map<string, number>>;
+
 /** Positive observations only. Never infer absence from a partial or filtered scan. */
 export class FolderLocations {
-  private readonly roots = new Map<string, Map<string, Set<string>>>();
+  private observation = 0;
+  private readonly roots = new Map<string, LocationsByUuid>();
 
   public constructor(private readonly app: App) {}
 
@@ -30,7 +33,7 @@ export class FolderLocations {
     if (!paths) {
       return;
     }
-    for (const relative of paths) {
+    for (const relative of paths.keys()) {
       if (path.resolve(root, relative) === folder) {
         paths.delete(relative);
         this.save(root);
@@ -42,7 +45,7 @@ export class FolderLocations {
   public indexedForWrites(root: string): (uuid: string, targetPath: string) => string[] {
     const folders = new PathBranches();
     for (const paths of this.entries(root).values()) {
-      for (const relative of paths) {
+      for (const relative of paths.keys()) {
         const absolute = path.resolve(root, relative);
         folders.add(absolute, absolute);
       }
@@ -54,24 +57,28 @@ export class FolderLocations {
     if (!path.isAbsolute(root)) {
       return [];
     }
-    return [...this.entries(root).get(uuid) ?? []].map((relative) => path.resolve(root, relative));
+    return [...this.entries(root).get(uuid)?.keys() ?? []].map((relative) => path.resolve(root, relative));
   }
 
   /** Include other identities when their markers could create a nested binding. */
   public knownForWrite(root: string, uuid: string, targetPath: string): string[] {
-    if (!path.isAbsolute(root)) {
-      return [];
-    }
-    const folders = new Set<string>();
-    for (const [id, paths] of this.entries(root)) {
-      for (const relative of paths) {
-        const folder = path.resolve(root, relative);
-        if (id === uuid || !relative || pathsOverlap(folder, targetPath)) {
-          folders.add(folder);
+    return [...this.observationsForWrite(root, uuid, targetPath).keys()];
+  }
+
+  /** A repeat sighting can invalidate a negative check even when the path was already cached. */
+  public observationsForWrite(root: string, uuid: string, targetPath: string): Map<string, number> {
+    const folders = new Map<string, number>();
+    if (path.isAbsolute(root)) {
+      for (const [id, paths] of this.entries(root)) {
+        for (const [relative, observation] of paths) {
+          const folder = path.resolve(root, relative);
+          if (id === uuid || !relative || pathsOverlap(folder, targetPath)) {
+            folders.set(folder, Math.max(observation, folders.get(folder) ?? 0));
+          }
         }
       }
     }
-    return [...folders];
+    return folders;
   }
 
   public observed(scan: ExternalScanResult, root = scan.rootPath): void {
@@ -104,7 +111,7 @@ export class FolderLocations {
     }
   }
 
-  private add(entries: Map<string, Set<string>>, root: string, uuid: string, folder: string): boolean {
+  private add(entries: LocationsByUuid, root: string, uuid: string, folder: string): boolean {
     if (!isCanonicalUuid(uuid) || !path.isAbsolute(folder) || folder.includes('\0')) {
       return false;
     }
@@ -113,22 +120,20 @@ export class FolderLocations {
     if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
       return false;
     }
-    const paths = entries.get(uuid) ?? new Set<string>();
-    if (paths.has(relative)) {
-      return false;
-    }
-    paths.add(relative);
+    const paths = entries.get(uuid) ?? new Map<string, number>();
+    const isNew = !paths.has(relative);
+    paths.set(relative, ++this.observation);
     entries.set(uuid, paths);
-    return true;
+    return isNew;
   }
 
-  private entries(root: string): Map<string, Set<string>> {
+  private entries(root: string): LocationsByUuid {
     const key = this.key(root);
     const cached = this.roots.get(key);
     if (cached) {
       return cached;
     }
-    const entries = new Map<string, Set<string>>();
+    const entries: LocationsByUuid = new Map();
     this.roots.set(key, entries);
     try {
       const local: Partial<App> = this.app;
@@ -170,7 +175,7 @@ export class FolderLocations {
   private save(root: string): void {
     try {
       const key = this.key(root);
-      const data = Object.fromEntries([...this.entries(root)].map(([uuid, paths]) => [uuid, [...paths]]));
+      const data = Object.fromEntries([...this.entries(root)].map(([uuid, paths]) => [uuid, [...paths.keys()]]));
       const local: Partial<App> = this.app;
       if (local.saveLocalStorage) {
         local.saveLocalStorage(key, data);

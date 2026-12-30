@@ -60,6 +60,9 @@ interface MoveEvidence {
   onSkippedMove?: (row: ReconcileMoveRow, message: string) => void;
 }
 
+/** A verified binding conflict can invalidate one approval without failing the run. */
+export class BindingConflictError extends Error {}
+
 /** Recheck remembered copies and overlaps. At confirmation, inspect both paths before indexing conflicts. */
 export async function checkReconcileLocations(
   plan: ReconcilePlan,
@@ -297,10 +300,10 @@ async function executeMove(
     try {
       await evidence.checkMove?.(row, markers);
     } catch (error: unknown) {
-      if (!evidence.onSkippedMove) {
+      if (!(error instanceof BindingConflictError) || !evidence.onSkippedMove) {
         throw error;
       }
-      evidence.onSkippedMove(row, error instanceof Error ? error.message : String(error));
+      evidence.onSkippedMove(row, error.message);
       return null;
     }
     await assertNoSymlinkInMovePath(externalRootPath, row.sourcePath);

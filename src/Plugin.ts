@@ -152,6 +152,7 @@ import {
   assertNoPendingSetup
 } from './storage/pendingReservations.ts';
 import {
+  BindingConflictError,
   checkReconcileLocations,
   executeReconcilePlan
 } from './storage/reconcileExecutor.ts';
@@ -453,7 +454,7 @@ export class Plugin extends ObsidianPlugin {
 
   private async assertNoKnownConflict(root: string, target: string, uuid = '', selectedFolder?: string): Promise<void> {
     if (await resolveExternalRootPath(this.settings.externalRootPath) !== root) {
-      throw new Error('The configured external root changed.');
+      throw new BindingConflictError('The configured external root changed.');
     }
     let known = this.locations.knownForWrite(root, uuid, target);
     if (selectedFolder && known.includes(selectedFolder) && await inspectGroupMarker(root, selectedFolder, uuid)) {
@@ -461,7 +462,7 @@ export class Plugin extends ObsidianPlugin {
     }
     const errors = await this.knownMarkerErrors(root, target, uuid, known);
     if (errors.length) {
-      throw new Error(errors.join(' '));
+      throw new BindingConflictError(errors.join(' '));
     }
   }
 
@@ -714,15 +715,15 @@ export class Plugin extends ObsidianPlugin {
     const bindings = await readVaultBindings(this.app, paths);
     const current = this.getMarkdownNotePaths();
     if (JSON.stringify(paths) !== JSON.stringify(current)) {
-      throw new Error('Vault paths changed during the ownership check. Run reconcile again.');
+      throw new BindingConflictError('Vault paths changed during the ownership check. Run reconcile again.');
     }
     const [checked] = checkReconcileNotePaths([row], current, root, bindings);
     if (checked?.kind === 'conflict') {
-      throw new Error(checked.message);
+      throw new BindingConflictError(checked.message);
     }
     const other = markers.find((uuid) => uuid !== row.uuid && bindings.bindings.has(uuid));
     if (other) {
-      throw new Error(`Moving this folder would also move the binding for UUID ${other}.`);
+      throw new BindingConflictError(`Moving this folder would also move the binding for UUID ${other}.`);
     }
     await this.assertNoKnownConflict(root, row.sourcePath, row.uuid);
     await this.assertNoKnownConflict(root, row.targetPath);
@@ -966,7 +967,7 @@ export class Plugin extends ObsidianPlugin {
         }
       },
       journalRoot: () => this.getSetupJournalRootPath(),
-      knownFolders: (uuid, root, target) => this.locations.knownForWrite(root, uuid, target),
+      markerObservations: (uuid, root, target) => this.locations.observationsForWrite(root, uuid, target),
       mutate: async (operation) => {
         if (this.isMutationInProgress) {
           throw new Error('Another mutation is running. Try again when it finishes.');
