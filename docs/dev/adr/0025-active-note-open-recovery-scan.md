@@ -58,7 +58,9 @@ whether exact-name candidate folders were available for adoption.
    UUID-named markers in that folder warrant a warning. Unsafe paths, malformed
    evidence or conflicting legacy markers prevent automatic opening. Multiple
    known folders for one UUID require explicit inspection, even when one is
-   expected. Never record a preferred copy.
+   expected. Keep unchecked locations visible and allow explicit inspection
+   of the verified copies. Include verified adoption results in the device's
+   known locations even after Status closes. Never record a preferred copy.
 5. Ask before searching for an unresolved UUID by default. Automatic search
    skips the question. Keep the editor usable and show progress and Cancel.
    At most one broad external scan may run across commands and tabs. Report
@@ -71,7 +73,8 @@ whether exact-name candidate folders were available for adoption.
 7. Recheck the source, owner, UUID, root and destination before acting on
    delayed results. A single verified match can open without a follow-up
    dialog if the starting note is still active. After a note switch, offer
-   **Open** or **Review** without taking focus.
+   **Open** or **Review** without taking focus. Apply this rule to targeted
+   lookups and prompts as well as broad searches.
 
 ### Candidate Matching
 
@@ -98,7 +101,16 @@ External-root ignore pattern semantics are governed by
 Ignored folders are not traversed and do not contribute marker evidence to the
 active-note recovery scan. If the expected folder itself is ignored, recovery can
 still explain that state but safe create/adopt actions for that ignored target
-are disabled.
+are disabled. Discard deferred recovery actions when the external or template
+exclusions change.
+
+### Recovery writes
+
+Before creating a folder or adopting a candidate, check for a single eligible
+vault owner of the UUID. Recheck the selected destination, its ancestors and
+included descendants for marker conflicts. A candidate may have a different
+path from the note's expected folder. A conflict specific to one candidate
+leaves unrelated safe candidates available.
 
 ### Missing marker in the expected folder
 

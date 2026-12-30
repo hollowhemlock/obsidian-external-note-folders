@@ -195,7 +195,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | Combination | Expected behavior |
 | --- | --- |
 | V0 or V1 | No-op notice |
-| V2 in any external-root state | Generates an unused vault UUID and writes note frontmatter only; no external scan |
+| V2 with no competing or overlapping binding | Generate an unused vault UUID and write note frontmatter only. No external scan. |
+| V2 + enclosing or descendant V3 | Refuse assignment even when metadata is uncached or the root is unset. Ordinary unbound children remain eligible. |
 | V3 | Reports existing identity; does not rewrite |
 | V4/V5/V6 | Blocks invalid frontmatter |
 | V7/V8 anywhere in vault | Existing duplicate identities do not cause a newly generated UUID collision; retry generation if necessary |
@@ -228,9 +229,10 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V2 + no owner | Open a matching unmarked directory. An identified directory requires a choice of folder or verified owner. No search or binding. |
 | V2 + V12 | Compare notes and their UUID locations. A choice applies once. Block repairs. |
 | V3 + V15 | Recheck device-local hints. Ask before searching unless automatic search is enabled. |
-| Any broad scan active | Keep local navigation available. Report busy and require manual retry for another scan. |
+| Any broad scan active | Keep local navigation available. Report busy and require manual retry. A rejected command leaves the running scan valid. |
 | Cancel or unload | Drain pending reads. Discard the cancelled result. |
-| Starting note changed | Offer Open or Review. Revalidate the original context and marker on click. |
+| Starting note changed during lookup | Offer Open or Review, including direct path checks and prompts. Revalidate the original context and marker on click. |
+| Exclusions changed during or after search | Discard deferred review and refuse stale creation or adoption. |
 | V4/V5/V6 | Block invalid identity |
 | V3 + T4 | Fast-open expected; no fallback scan |
 | V3 + T11 | Open the matching expected folder and show a nonblocking additional-marker warning |
@@ -238,6 +240,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V3 + T0 + R0 | Recovery modal offers create expected |
 | V3 + T0 + R2 single off-path active UUID | Open verified folder when still on the starting note |
 | V3 + T0 + R3 duplicate active UUID | Require explicit inspection of each copy, including after restart |
+| R3 + G7 | Show unchecked copies and allow explicit inspection of verified copies only. |
+| V7/V8 or T23/T24 during recovery | Block writes to the affected destination. Check the actual candidate path and fresh vault ownership. |
 | V3 + T2/T3 + R0 | Modal offers write marker/adopt expected |
 | V3 + T2/T3 + R2 | Open the verified off-path UUID location |
 | V3 + T8/T9/T10/T13 + R0 | Block expected path and explain the issue |
@@ -324,6 +328,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | --- | --- |
 | V3 + T4 | `already-correct` |
 | V3 + T0 + R2 | `move` actual folder to expected |
+| V3 + V2 with the same destination | Classify only this move as `competing-note-path`, including at confirmation. Keep other approved moves usable. |
 | V3 + T2/T3 + R2 | `conflict`: `target-unmarked-occupied` |
 | V3 + T8/T9/T10 + R2 | `conflict`: target already bound or malformed |
 | V3 + T17 | `conflict`: `target-ignored` |
@@ -479,6 +484,9 @@ now reflected in the coverage ledger.
 | Export dialog open during completion | Export uses one pinned revision; forensic exports use original scan | Session |
 | Duplicate, obsolete, disposed, or incompatible update | Do not republish or overwrite current report | Session |
 | Full scan overlapping adoption | Retain newer verified evidence; disclose superseded scan | Session |
+| Verified adoption, then Open | Recheck the adopted path and compare any other verified copies without a rescan | Plugin |
+| Deferred refresh with changed roots or exclusions | Keep the report stale and require manual refresh | Session |
+| Move blocked before rename | Allow resume after the conflict clears. Require inspection if rename was attempted. | Controller |
 | Completed journal with failed presentation | No repeated mutation; read-only targeted retry | Controller/session |
 | Zero, one, multiple, blocked or unreadable suggestions | Local reads only; sole suitable candidate can preselect; ambiguity requires choice | Dialog/controller/rendered |
 | Preview cancellation and shared work | No writes; settle cancelled work; do not reuse completed authority | Preview/state tests |

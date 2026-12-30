@@ -8,6 +8,7 @@ import {
   toExternalRelativeDisplayPath
 } from './displayPath.ts';
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
+import { findNotePathConflict } from './notePathConflict.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -33,6 +34,7 @@ export interface ReconcileConflictInput {
 
 export type ReconcileConflictReason =
   | 'ancestor-bound-folder'
+  | 'competing-note-path'
   | 'descendant-bound-folder'
   | 'source-missing'
   | 'source-outside-root'
@@ -110,6 +112,7 @@ interface PlannerContext {
 export function buildReconcilePlan(input: {
   externalScan: ExternalScanResult;
   mutationSequence: number;
+  notePaths: readonly string[];
   vaultScan: VaultScanResult;
 }): ReconcilePlan {
   const verifyReport = buildVerifyReport(input.vaultScan, input.externalScan);
@@ -136,7 +139,7 @@ export function buildReconcilePlan(input: {
     }
   }
 
-  const sortedRows = sortRows(rows);
+  const sortedRows = sortRows(checkReconcileNotePaths(rows, input.notePaths, input.externalScan.rootPath));
   const summaryText = buildSummaryText(verifyReport.errors, verifyReport.warnings, sortedRows);
   return {
     errors: verifyReport.errors,
@@ -168,6 +171,26 @@ export function buildSelectedReconcilePlan(externalScan: ExternalScanResult, not
     summaryText: 'Move one external folder',
     warnings: []
   };
+}
+
+/** Only downgrade approved moves. A conflict resolved after preview still needs a new plan. */
+export function checkReconcileNotePaths(rows: readonly ReconcilePlanRow[], notePaths: readonly string[], root: string): ReconcilePlanRow[] {
+  return rows.map((row) => {
+    if (row.kind !== 'move') {
+      return row;
+    }
+    const conflict = findNotePathConflict(row.notePath, notePaths, root);
+    return conflict
+      ? buildConflict({
+        currentExternalFolder: row.currentExternalFolder,
+        message: conflict.message,
+        notePath: row.notePath,
+        reason: 'competing-note-path',
+        targetExternalFolder: row.targetExternalFolder,
+        uuid: row.uuid
+      })
+      : row;
+  });
 }
 
 function buildBindingUuidsByIdentity(bindings: Map<string, string>): Map<string, string> {

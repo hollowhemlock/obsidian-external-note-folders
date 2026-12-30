@@ -13,6 +13,11 @@ import {
   buildExternalRootIgnoreMatcher,
   formatIgnoredDirectoryWarnings
 } from './externalRootIgnore.ts';
+import { pathsOverlap } from './groupAdoption.ts';
+import {
+  buildExistingIdentifiedNoteTargets,
+  findIdentifiedNoteConflict
+} from './identifiedNoteTargets.ts';
 import { normalizePathForIdentity } from './pathPolicy.ts';
 
 export interface OpenExternalFolderRecoveryPlan {
@@ -86,10 +91,14 @@ export function buildOpenExternalFolderRecoveryPlan(input: {
   const activeMatchIdentities = new Set(activeMatches.map((row) => normalizePathForIdentity(row.folderPath)));
   const malformedMarkerParents = buildMalformedMarkerParents(input.externalScan);
   const markerUuidByFolderIdentity = buildMarkerUuidByFolderIdentity(input.externalScan);
+  const checkDestination = activeMatches.length ? null : buildDestinationCheck(input, errors);
+  const expectedConflict = checkDestination && (input.expectedState.kind === 'missing' || input.expectedState.kind === 'unmarked')
+    ? checkDestination(expectedFolderPath)
+    : null;
   const candidateRows = input.externalScan.directories
     .filter((folderPath) => normalizeBasenameForIdentity(folderPath) === expectedBasenameIdentity)
-    .map((folderPath) =>
-      buildCandidateRow({
+    .map((folderPath) => {
+      const row = buildCandidateRow({
         activeMatchIdentities,
         folderPath,
         malformedMarkerParents,
@@ -97,10 +106,15 @@ export function buildOpenExternalFolderRecoveryPlan(input: {
         rootPath: input.externalScan.rootPath,
         uuid: input.uuid,
         vaultScan: input.vaultScan
-      })
-    );
+      });
+      if (checkDestination && row.markerStatus === 'unmarked') {
+        row.markerMessage = checkDestination(folderPath);
+      }
+      return row;
+    });
   const candidateIdentities = new Set(candidateRows.map((row) => normalizePathForIdentity(row.folderPath)));
   const warnings = [
+    ...(expectedConflict ? [expectedConflict] : []),
     ...formatIgnoredDirectoryWarnings(input.externalScan.ignoredDirectories),
     ...input.externalScan.skippedDirectories.map(formatSkippedDirectoryWarning),
     ...(expectedFolderIgnored
@@ -113,7 +127,7 @@ export function buildOpenExternalFolderRecoveryPlan(input: {
       })
       .map((issue) => `Malformed non-candidate marker at ${issue.location}: ${issue.message}`)
   ].sort();
-  const canOfferExpectedActions = errors.length === 0 && activeMatches.length === 0 && !expectedFolderIgnored;
+  const canOfferExpectedActions = errors.length === 0 && activeMatches.length === 0 && !expectedFolderIgnored && !expectedConflict;
   const sortedActiveMatches = sortActiveMatches(activeMatches);
   const sortedCandidateRows = sortCandidateRows(candidateRows);
   const summaryText = buildSummaryText({
@@ -193,6 +207,35 @@ function buildCandidateRow(input: {
     ownerNotePath: markerState.uuid && markerState.uuid !== input.uuid
       ? input.vaultScan.bindings.get(markerState.uuid) ?? null
       : null
+  };
+}
+
+function buildDestinationCheck(input: Parameters<typeof buildOpenExternalFolderRecoveryPlan>[0], errors: string[]): (folder: string) => null | string {
+  const { externalScan, notePath, uuid, vaultScan } = input;
+  const owners = vaultScan.duplicatePaths.get(uuid) ?? [vaultScan.bindings.get(uuid)];
+  const otherOwner = owners.find((owner) => owner !== undefined && owner !== notePath);
+  if (otherOwner) {
+    errors.push(`UUID is already owned by ${otherOwner}.`);
+  }
+  const reserved = buildExistingIdentifiedNoteTargets(vaultScan, externalScan.rootPath, notePath);
+  const reservation = findIdentifiedNoteConflict(reserved, normalizePathForIdentity(input.expectedState.folderPath));
+  if (reservation) {
+    errors.push(reservation.message);
+  }
+  const evidence = [
+    ...externalScan.bindings.values(),
+    ...[...externalScan.duplicatePaths.values()].flat(),
+    ...externalScan.malformedMarkers.map((issue) => getParentPath(issue.location)),
+    ...externalScan.skippedDirectories.map((issue) => issue.location),
+    ...(externalScan.markerConflicts ?? []).map((issue) => issue.location)
+  ];
+  return (folder) => {
+    const conflict = findIdentifiedNoteConflict(reserved, normalizePathForIdentity(folder));
+    if (conflict) {
+      return conflict.message;
+    }
+    const overlap = evidence.find((location) => pathsOverlap(location, folder));
+    return overlap ? `Cannot bind ${folder}. Marker evidence or an unchecked path overlaps this folder (${overlap}).` : null;
   };
 }
 

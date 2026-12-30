@@ -30,6 +30,7 @@ import {
 import type { OpenExternalFolderRecoveryPlan } from './core/openExternalFolderRecovery.ts';
 import type { ReconcilePlan } from './core/reconcilePlan.ts';
 import type { SetupPlan } from './core/setupPlan.ts';
+import type { OpenRecoveryModalInput } from './OpenRecoveryModal.ts';
 import type { AdoptionExecutionOperations } from './storage/adoptionExecutor.ts';
 import type {
   SetupExecutionOperations,
@@ -49,6 +50,26 @@ import {
 vi.mock('./storage/boundExternalFolder.ts', async (importOriginal) => ({
   ...await importOriginal<typeof import('./storage/boundExternalFolder.ts')>(),
   openExternalFolderInFileManager: vi.fn(async () => undefined)
+}));
+
+const reconcile = vi.hoisted(() => vi.fn<(plan: ReconcilePlan) => void>());
+vi.mock('./ReconcilePlanModal.ts', () => ({
+  ReconcilePlanModal: class {
+    public constructor(_app: App, private readonly plan: ReconcilePlan) {}
+    public open(): void {
+      reconcile(this.plan);
+    }
+  }
+}));
+
+const recovery = vi.hoisted(() => vi.fn<(input: OpenRecoveryModalInput) => void>());
+vi.mock('./OpenRecoveryModal.ts', () => ({
+  OpenRecoveryModal: class {
+    public constructor(_app: App, private readonly input: OpenRecoveryModalInput) {}
+    public open(): void {
+      recovery(this.input);
+    }
+  }
 }));
 
 vi.mock('./storage/scanExternalRoot.ts', async (importOriginal) => ({
@@ -73,6 +94,7 @@ interface SetupCommands {
   runAssignUuidCommand: () => Promise<void>;
   runMutatingCommand: (action: string, operation: () => Promise<unknown>) => Promise<void>;
   runOpenExternalFolderCommand: () => Promise<void>;
+  runReconcileCommand: () => Promise<void>;
   runReconcileExecuteCommand: (plan: ReconcilePlan) => Promise<void>;
   runSetupExecuteCommand: (plan: SetupPlan) => Promise<void>;
   runSetupExternalFolderCommand: () => Promise<void>;
@@ -132,6 +154,86 @@ describe('setup command safety', () => {
     } finally {
       compare.mockRestore();
     }
+  });
+
+  it.each([['Alpha/Research.md', 'Alpha.md'], ['Alpha.md', 'Alpha/Research.md']])(
+    'refuses to assign an identity to %s overlapping %s without an external root',
+    async (source, reserved) => {
+      const f = await createFixture();
+      f.plugin.settings.externalRootPath = '';
+      f.file.path = source;
+      f.addOwner(reserved);
+      f.plugin.app.metadataCache.getFileCache = (): null => null;
+      f.plugin.app.vault.adapter.read = async (file): Promise<string> => readFile(path.join(f.root, file), 'utf8');
+      vi.spyOn(f.commands, 'getActiveMarkdownFile').mockReturnValue(f.file);
+      await f.commands.runAssignUuidCommand();
+      expect(f.writeNote).not.toHaveBeenCalled();
+      expect(scanExternalRoot).not.toHaveBeenCalled();
+    }
+  );
+
+  it('assigns a structural note with ordinary children and ignores unrelated notes', async () => {
+    const f = await createFixture();
+    f.addOwner('Alpha/Research.md');
+    f.addOwner('Alphabets.md');
+    const read = vi.spyOn(f.plugin.app.vault.adapter, 'read').mockResolvedValue('Ordinary child');
+    vi.spyOn(f.commands, 'getActiveMarkdownFile').mockReturnValue(f.file);
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    await f.commands.runAssignUuidCommand();
+    expect(read).toHaveBeenCalledExactlyOnceWith('Alpha/Research.md');
+    expect(f.writeNote).toHaveBeenCalledOnce();
+    expect(scanExternalRoot).not.toHaveBeenCalled();
+  });
+
+  it('checks the actual target again after reading the vault', async () => {
+    const { candidate, f, modal } = await recoveryFixture();
+    const list = f.plugin.app.vault.adapter.list.bind(f.plugin.app.vault.adapter);
+    vi.spyOn(f.plugin.app.vault.adapter, 'list').mockImplementation(async (directory) => {
+      await writeFile(path.join(f.targetPath, `${OTHER_UUID}.exnf`), '');
+      return list(directory);
+    });
+    await expect(modal.onAdoptCandidate(candidate)).rejects.toThrow(/ancestor/iu);
+    expect(await readdir(candidate.folderPath)).toEqual([]);
+  });
+
+  it.each(['create', 'adopt'] as const)('rechecks vault ownership before recovery can %s a folder', async (mode) => {
+    const { candidate, f, modal } = await recoveryFixture();
+    f.addOwner('Beta.md', UUID);
+    // A newly synced note can exist on disk before its metadata is cached.
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    const action = mode === 'create' ? modal.onCreateExpected() : modal.onAdoptCandidate(candidate);
+    await expect(action).rejects.toThrow('Beta.md');
+    expect(await readdir(candidate.folderPath)).toEqual([]);
+    expect(await readdir(f.root)).not.toContain('Research');
+    expect(openExternalFolderInFileManager).not.toHaveBeenCalled();
+  });
+
+  it.each(['ancestor', 'descendant'])('checks a candidate for new %s marker evidence before adoption', async (direction) => {
+    const { candidate, modal } = await recoveryFixture();
+    const folder = direction === 'ancestor' ? path.dirname(candidate.folderPath) : path.join(candidate.folderPath, 'Nested');
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, `${OTHER_UUID}.exnf`), '');
+    await expect(modal.onAdoptCandidate(candidate)).rejects.toThrow(/ancestor|descendant/iu);
+    expect(await readdir(candidate.folderPath)).not.toContain(`${UUID}.exnf`);
+    expect(openExternalFolderInFileManager).not.toHaveBeenCalled();
+  });
+
+  it.each(['create', 'adopt'] as const)('rechecks exclusions before recovery can %s a folder', async (mode) => {
+    const { candidate, f, modal } = await recoveryFixture();
+    f.plugin.settings.externalRootIgnorePatterns.push(mode === 'create' ? 'Research/' : 'Alpha/');
+    const action = mode === 'create' ? modal.onCreateExpected() : modal.onAdoptCandidate(candidate);
+    await expect(action).rejects.toThrow(/changed|ignored|excluded/iu);
+    expect(await readdir(candidate.folderPath)).toEqual([]);
+    expect(await readdir(f.root)).not.toContain('Research');
+  });
+
+  it.each(['create', 'adopt'] as const)('allows a verified recovery to %s only the selected folder', async (mode) => {
+    const { candidate, modal } = await recoveryFixture();
+    const folder = mode === 'create' ? modal.plan.expectedFolderPath : candidate.folderPath;
+    await (mode === 'create' ? modal.onCreateExpected() : modal.onAdoptCandidate(candidate));
+    expect(await readdir(folder)).toEqual([`${UUID}.exnf`]);
+    expect(openExternalFolderInFileManager).toHaveBeenCalledExactlyOnceWith(folder);
+    expect(scanExternalRoot).toHaveBeenCalledOnce();
   });
 
   it('rejects a stale plan without advancing mutation sequence or writing', async () => {
@@ -261,6 +363,36 @@ describe('setup command safety', () => {
     expect(await readdir(fixture.targetPath)).toEqual([]);
     expect(fixture.writeNote).not.toHaveBeenCalled();
   });
+  it.each(['before preview', 'after preview'])('reconciles only the safe move when an unbound layout appears %s', async (timing) => {
+    const f = await createFixture();
+    f.frontmatter['exnf'] = UUID;
+    f.addOwner('Beta.md');
+    const external = path.join(f.root, 'external');
+    f.plugin.settings.externalRootPath = external;
+    for (const [name, id] of [['Alpha', UUID], ['Beta', OTHER_UUID]] as const) {
+      const source = path.join(external, 'Archive', name);
+      await mkdir(source, { recursive: true });
+      await writeFile(path.join(source, `${id}.exnf`), '');
+    }
+    const files = f.plugin.app.vault.getMarkdownFiles();
+    const competing = new TFile();
+    competing.path = 'Alpha/Alpha.md';
+    if (timing === 'before preview') {
+      files.push(competing);
+    }
+    await f.commands.runReconcileCommand();
+    const plan = reconcile.mock.calls[0]![0];
+    expect(plan.rows.map((row) => row.kind)).toEqual(timing === 'before preview' ? ['conflict', 'move'] : ['move', 'move']);
+    if (timing === 'after preview') {
+      files.push(competing);
+    }
+    await f.commands.runReconcileExecuteCommand(plan);
+    expect(await readdir(path.join(external, 'Archive', 'Alpha'))).toEqual([`${UUID}.exnf`]);
+    expect(await readdir(path.join(external, 'Beta'))).toEqual([`${OTHER_UUID}.exnf`]);
+    expect(await readdir(external)).not.toContain('Alpha');
+    expect(f.writeNote).not.toHaveBeenCalled();
+  });
+
   it('omits excluded templates from setup identity and descendant reservations', async () => {
     const fixture = await createFixture();
     fixture.addOwner('Alpha/Child.tpl.md');
@@ -534,6 +666,37 @@ describe('setup command safety', () => {
       targetPath,
       writeNote
     };
+  }
+
+  async function recoveryFixture(): Promise<{
+    candidate: OpenExternalFolderRecoveryPlan['candidateRows'][number];
+    f: SetupFixture;
+    modal: OpenRecoveryModalInput;
+  }> {
+    const f = await createFixture();
+    f.file.path = 'Research.md';
+    f.frontmatter['exnf'] = UUID;
+    f.plugin.settings.automaticFolderSearch = true;
+    f.plugin.settings.externalRootIgnorePatterns = [];
+    const vault = f.plugin.app.vault;
+    vault.adapter.list = async (): Promise<{ files: string[]; folders: string[] }> => ({
+      files: vault.getMarkdownFiles().map((file) => file.path),
+      folders: []
+    });
+    vault.adapter.read = async (file): Promise<string> => file === f.file.path ? `---\nexnf: ${UUID}\n---\n` : readFile(path.join(f.root, file), 'utf8');
+    await mkdir(path.join(f.targetPath, 'Research'));
+    vi.spyOn(f.commands, 'getActiveMarkdownFile').mockReturnValue(f.file);
+    const progress = vi.spyOn(NavigationUi.prototype, 'progress').mockReturnValue(() => undefined);
+    try {
+      await f.commands.runOpenExternalFolderCommand();
+    } finally {
+      progress.mockRestore();
+    }
+    const modal = recovery.mock.calls[0]![0];
+    expect(modal.plan.canCreateExpected).toBe(true);
+    const candidate = modal.plan.candidateRows[0]!;
+    expect(candidate).toMatchObject({ markerMessage: null, markerStatus: 'unmarked' });
+    return { candidate, f, modal };
   }
 
   async function interruptBeforeNote(

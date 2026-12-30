@@ -3,6 +3,7 @@ import type { VaultScanResult } from './verify.ts';
 import { normalizeDisplayPath } from './displayPath.ts';
 import {
   deriveExternalFolderPath,
+  deriveExternalFolderRelativeSegments,
   normalizePathForIdentity
 } from './pathPolicy.ts';
 
@@ -38,7 +39,7 @@ export function buildExistingIdentifiedNoteTargets(
     }
     try {
       targets.push({
-        identity: normalizePathForIdentity(deriveExternalFolderPath(notePath, externalRootPath)),
+        identity: identifiedTargetIdentity(notePath, externalRootPath),
         message: `note ${notePath} (${uuid})`
       });
     } catch {
@@ -64,6 +65,32 @@ export function findIdentifiedNoteConflict(
   return descendant
     ? { message: `Identified descendant note reserves a folder inside this target: ${descendant.message}`, reason: 'descendant-identified-note' }
     : null;
+}
+
+/** Assign must check the relevant notes even when their metadata has not loaded yet. */
+export function overlappingNotePaths(notePath: string, paths: readonly string[], root: string): string[] {
+  const target = identifiedTargetIdentity(notePath, root);
+  return paths.filter((candidate) => {
+    if (candidate === notePath) {
+      return false;
+    }
+    try {
+      const other = identifiedTargetIdentity(candidate, root);
+      return other === target || isDescendantIdentity(target, other) || isDescendantIdentity(other, target);
+    } catch {
+      // An unsupported note cannot reserve a derived path.
+      return false;
+    }
+  });
+}
+
+/** Assign can run before a device has an external root. */
+function identifiedTargetIdentity(notePath: string, externalRootPath: string): string {
+  return normalizePathForIdentity(
+    externalRootPath
+      ? deriveExternalFolderPath(notePath, externalRootPath)
+      : deriveExternalFolderRelativeSegments(notePath).join('/')
+  );
 }
 
 function isDescendantIdentity(childIdentity: string, parentIdentity: string): boolean {

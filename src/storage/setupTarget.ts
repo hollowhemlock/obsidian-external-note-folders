@@ -75,16 +75,17 @@ export async function createSetupTargetExclusively(
   }
 }
 
-export async function inspectSetupTarget(input: {
-  directoryPolicy?: (directory: string) => Promise<null | string>;
-  externalRootPath: string;
-  ignorePatterns: readonly string[];
-  notePath: string;
-  shallow?: boolean;
-  signal?: AbortSignal;
-}): Promise<SetupTargetInspection> {
+export async function inspectSetupTarget(
+  input: {
+    directoryPolicy?: (directory: string) => Promise<null | string>;
+    externalRootPath: string;
+    ignorePatterns: readonly string[];
+    shallow?: boolean;
+    signal?: AbortSignal;
+  } & ({ notePath: string } | { targetPath: string })
+): Promise<SetupTargetInspection> {
   const externalRootPath = await resolveExternalRootPath(input.externalRootPath);
-  const targetPath = deriveExternalFolderPath(input.notePath, externalRootPath);
+  const targetPath = 'targetPath' in input ? path.resolve(input.targetPath) : deriveExternalFolderPath(input.notePath, externalRootPath);
   assertPathIsWithinRoot(externalRootPath, targetPath);
   const ignoreMatcher = buildExternalRootIgnoreMatcher(externalRootPath, input.ignorePatterns);
   const inspection: SetupTargetInspection = {

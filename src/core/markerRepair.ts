@@ -46,11 +46,7 @@ export function buildMarkerRepairPlan(input: {
   notes: readonly MarkerRepairNote[];
 }): MarkerRepairPlan {
   const { context, inspection, notes } = input;
-  const errors = [...inspection.errors];
-  const selected = notes.find((note) => note.notePath === context.notePath);
-  if (selected?.identity.kind !== 'valid' || selected.identity.uuid !== context.uuid) {
-    errors.push('The note identity changed or could not be read.');
-  }
+  const errors = [...inspection.errors, ...markerOwnershipErrors(context, notes)];
   if (identity(deriveExternalFolderPath(context.notePath, context.externalRootPath)) !== identity(context.targetPath)) {
     errors.push('The note no longer maps to this folder.');
   }
@@ -66,7 +62,6 @@ export function buildMarkerRepairPlan(input: {
   if (inspection.targetMarkerUuids.some((uuid) => uuid !== context.uuid)) {
     errors.push('This folder contains another marker identity.');
   }
-  checkOwnership(context, notes, errors);
   for (const folder of input.knownMatches) {
     errors.push(`This UUID is already present elsewhere: ${folder}`);
   }
@@ -102,10 +97,17 @@ export function isMarkerRepairOmissions(value: unknown): value is MarkerRepairOm
     && 'location' in item && typeof item.location === 'string' && 'reason' in item && typeof item.reason === 'string'
   );
 }
-export function sameMarkerRepairScope(a: MarkerRepairPlan, b: MarkerRepairPlan): boolean {
-  return JSON.stringify(a.repairContext) === JSON.stringify(b.repairContext) && JSON.stringify(a.omissions) === JSON.stringify(b.omissions);
-}
-function checkOwnership(context: MarkerRepairContext, notes: readonly MarkerRepairNote[], errors: string[]): void {
+/** A recovered folder may be offset from the note's expected path. Both must be free of competing bindings. */
+export function markerOwnershipErrors(
+  context: Pick<MarkerRepairContext, 'externalRootPath' | 'notePath' | 'targetPath' | 'uuid'>,
+  notes: readonly MarkerRepairNote[]
+): string[] {
+  const errors: string[] = [];
+  const selected = notes.find((note) => note.notePath === context.notePath);
+  if (selected?.identity.kind !== 'valid' || selected.identity.uuid !== context.uuid) {
+    errors.push('The note identity changed or could not be read.');
+  }
+  const expected = deriveExternalFolderPath(context.notePath, context.externalRootPath);
   for (const note of notes) {
     if (note.notePath === context.notePath) {
       continue;
@@ -119,8 +121,16 @@ function checkOwnership(context: MarkerRepairContext, notes: readonly MarkerRepa
     } catch {
       continue;
     }
-    if (identity(target) === identity(context.targetPath) || (note.identity.kind !== 'missing' && pathsOverlap(target, context.targetPath))) {
+    if (
+      identity(target) === identity(expected)
+      || (note.identity.kind !== 'missing' && (pathsOverlap(target, expected) || pathsOverlap(target, context.targetPath)))
+    ) {
       errors.push(`Another note reserves this target: ${note.notePath}.`);
     }
   }
+  return errors;
+}
+
+export function sameMarkerRepairScope(a: MarkerRepairPlan, b: MarkerRepairPlan): boolean {
+  return JSON.stringify(a.repairContext) === JSON.stringify(b.repairContext) && JSON.stringify(a.omissions) === JSON.stringify(b.omissions);
 }

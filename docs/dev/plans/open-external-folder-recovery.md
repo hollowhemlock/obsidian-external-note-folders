@@ -83,6 +83,8 @@ and applicable actions. A clean success needs no follow-up dialog.
 | Existing unmarked expected folder | Offer the shared [marker-only preview](../adr/0031-pragmatic-active-note-setup.md#marker-only-repair-for-an-identified-note) for an unambiguous owner, including from a supporting note. |
 | Different marker at expected path | Check known locations and offer to search for the requested UUID. |
 | Unmarked exact-name candidate elsewhere | Only a direct owner may explicitly adopt it when no match or blocking error is known. |
+| Competing vault owner or nested binding | Check the UUID owner, the note's expected path and the actual destination before writing. Reject overlapping marker evidence or an unchecked destination. |
+| Exclusions changed after lookup | Require a new Open request before reviewing or acting on the result. |
 | Candidate belongs to another UUID | Show the existing identity and any known owner. Do not overwrite it. |
 | Unconfigured, unavailable or unreadable root | Explain the root problem. Never infer that individual folders are absent. |
 | Unsafe path, link, non-file marker, malformed marker or conflicting legacy marker | Do not automatically open or modify the affected destination. |

@@ -544,7 +544,33 @@
         "R2",
         "R3"
       ],
-      "notes": "Checks destination, inherited notices, explicit inspection, cache isolation, cancellation and note switches."
+      "notes": "Checks destination, inherited notices, inspection with unchecked copies, cache isolation, cancellation, changed exclusions and focus after note switches."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "recovery-write-preflight",
+      "testPath": "src/Plugin.setup.test.ts",
+      "stateIds": [
+        "V2",
+        "V3",
+        "V7",
+        "V14",
+        "T23",
+        "T24"
+      ],
+      "notes": "Assign checks overlapping notes without relying on cached metadata. Recovery rechecks unique ownership, exclusions and marker topology before writing."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "verified-adoption-and-busy-scans",
+      "testPath": "src/Plugin.scans.test.ts",
+      "stateIds": [
+        "V15",
+        "R3"
+      ],
+      "notes": "Verified adoptions feed navigation and duplicate detection. Busy commands leave the active scan valid."
     },
     {
       "kind": "unit-test",
@@ -554,7 +580,18 @@
       "stateIds": [
         "V11"
       ],
-      "notes": "Assignment and setup block competing unassigned layouts before writing."
+      "notes": "Assignment and setup block competing unassigned layouts before writing. Reconcile skips only the affected move if a competing unbound note appears before or after preview."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "status",
+      "scenario": "deferred-refresh-scope",
+      "testPath": "src/ui/auditSession.test.ts",
+      "stateIds": [
+        "G6",
+        "G9"
+      ],
+      "notes": "After a repair, a deferred unfiltered refresh retains its mode only when both roots and exclusion settings are unchanged."
     },
     {
       "kind": "unit-test",
@@ -566,7 +603,7 @@
         "V10",
         "V11"
       ],
-      "notes": "Checks explicit layout overrides, resume after preference changes, and inheritance warnings."
+      "notes": "Checks layout overrides, inheritance warnings, retry after a pre-rename refusal and manual inspection after an uncertain rename."
     },
     {
       "kind": "unit-test",

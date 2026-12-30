@@ -55,7 +55,10 @@ Show the current operation and progress to a competing caller. End the new
 request and allow manual retry. A cancelled traversal retains its reservation
 until pending reads drain. A deferred post-write status refresh may run once
 after the reservation clears. Keep the previous results visibly stale and
-preserve the scan mode. This exception never queues user commands.
+preserve the scan mode only for the original vault, external root and exclusion
+settings. A scope change requires a manual refresh. This exception never queues
+user commands. Reserve a required scan before announcing mutation activity so
+a rejected command cannot invalidate a running Status scan.
 
 ### Consequences
 

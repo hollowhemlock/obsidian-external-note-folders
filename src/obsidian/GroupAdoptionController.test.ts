@@ -420,6 +420,29 @@ describe('folder adoption controller recovery', () => {
     expect(await readFile(path.join(f.folder, `${uuid}.exnf`), 'utf8')).toBe('Original bytes');
     expect(await readFile(f.absolute('Group/Group.md'), 'utf8')).toBe('Created while repairing');
     expect(await f.controller.pending()).toHaveLength(1);
+    const [file] = await f.controller.pending();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: false, stage: 'move' });
+
+    await rename(f.absolute('Group/Group.md'), f.absolute('Other.md'));
+    await f.controller.resume(file!);
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(f.processFrontMatter).toHaveBeenCalledOnce();
+    expect(await readFile(f.absolute('Group.md'), 'utf8')).toContain(uuid);
+    expect(await readFile(f.absolute('Other.md'), 'utf8')).toBe('Created while repairing');
+    expect(await f.controller.pending()).toEqual([]);
+  });
+
+  it('does not retry a rename that may already have changed links', async () => {
+    const f = await fixture();
+    await f.addNote('Old.md', 'Body');
+    const preview = await f.controller.preview(f.folder, 'Old.md', true, new AbortController().signal);
+    f.renameFile.mockRejectedValueOnce(new Error('Link update failed'));
+    await expect(f.controller.execute(preview.plan, preview.content)).rejects.toThrow('Link update failed');
+    const [file] = await f.controller.pending();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: true, stage: 'move' });
+    await expect(f.controller.resume(file!)).rejects.toThrow('interrupted rename');
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: true, stage: 'move' });
   });
 
   it.each(['beside', 'inside'] as const)('moves an already-bound note %s without changing its marker or UUID', async (layout) => {

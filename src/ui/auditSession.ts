@@ -42,13 +42,13 @@ export class AuditSession {
   public workingSnapshot: AuditSnapshot | undefined;
   private applying = false;
   private readonly completed = new Set<string>();
-  private configuration: string | undefined;
   private controller: AbortController | undefined;
   private disposed = false;
   private mutationRevision = -1;
   private pendingRefresh: import('../core/auditTypes.ts').StatusScanMode | undefined;
   private revision = 0;
   private scanning = false;
+  private scope: ({ configuration: string | undefined } & ScanContext) | undefined;
   private updates: Promise<void> = Promise.resolve();
   private waitingForScan: Promise<void> | undefined;
 
@@ -134,6 +134,10 @@ export class AuditSession {
     this.scanStatus('Scanning physical roots…', true);
     try {
       context = this.host.scanContext?.() ?? {};
+      const scope = { ...context, configuration };
+      if (!this.model) {
+        this.scope = scope;
+      }
       const snapshot = await this.host.scan({
         onProgress: (counts) => {
           if (this.disposed || performance.now() - lastProgress < PROGRESS_INTERVAL_MS) {
@@ -167,7 +171,7 @@ export class AuditSession {
       if (startedRevision !== this.revision) {
         return;
       }
-      this.configuration = configuration;
+      this.scope = scope;
       this.snapshot = snapshot;
       this.workingSnapshot = snapshot;
       this.originalModel = model;
@@ -254,7 +258,7 @@ export class AuditSession {
   private assertCompatible(change: VerifiedBindingChange, baseline: AuditSnapshot): void {
     const currentConfiguration = this.host.configuration?.();
     if (
-      currentConfiguration && (configurationKey(currentConfiguration) !== this.configuration
+      currentConfiguration && (configurationKey(currentConfiguration) !== this.scope?.configuration
         || configurationKey(currentConfiguration) !== configurationKey({ ignorePatterns: change.ignorePatterns, templatePatterns: change.templatePatterns }))
     ) {
       throw new Error('Report configuration changed; refresh the report.');
@@ -314,6 +318,15 @@ export class AuditSession {
     }
     const mode = this.pendingRefresh;
     this.pendingRefresh = undefined;
+    // An unfiltered scan was authorized for the original report's roots and settings only.
+    const context = this.host.scanContext?.();
+    if (
+      context?.externalRoot !== this.scope?.externalRoot || context?.vaultRoot !== this.scope?.vaultRoot
+      || configurationKey(this.host.configuration?.()) !== this.scope?.configuration
+    ) {
+      this.scanStatus('Report roots or settings changed. Refresh manually.', false);
+      return;
+    }
     await this.refresh(mode);
   }
 

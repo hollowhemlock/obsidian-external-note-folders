@@ -636,6 +636,11 @@ export class GroupAdoptionController {
           if (!plan.sourcePath || plan.sourcePath === plan.notePath) {
             return;
           }
+          if (interrupted) {
+            throw new Error('An interrupted rename may have updated links. Inspect both note paths and links; manual recovery is required.');
+          }
+          // The journal already records intent on disk. If a check fails, persist a retryable refusal with its error.
+          journal.attempted = false;
           if (plan.inspectionPolicy) {
             await this.preflightResume(journal, acknowledgedDescendants);
           }
@@ -647,15 +652,14 @@ export class GroupAdoptionController {
             throw new Error('Marker disappeared before the move.');
           }
           const source = this.app.vault.getAbstractFileByPath(plan.sourcePath);
-          if (interrupted) {
-            throw new Error('An interrupted rename may have updated links. Inspect both note paths and links; manual recovery is required.');
-          }
           if (!(source instanceof TFile) || await this.app.vault.read(source) !== journal.preparedContent) {
             throw new Error('Source note changed before relocation.');
           }
           await this.assertDestination(plan);
           await this.parents(plan.notePath);
           this.assertDistinctPaths(plan);
+          // eslint-disable-next-line require-atomic-updates -- The mutation lock gives this executor sole ownership until rename completes.
+          journal.attempted = true;
           await this.app.fileManager.renameFile(source, plan.notePath);
         },
         note: async () => {

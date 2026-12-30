@@ -212,6 +212,43 @@ describe('Open external folder', () => {
     expect(f.write).not.toHaveBeenCalled();
     expect(f.scan).not.toHaveBeenCalled();
   });
+  it('offers a delayed unbound folder and rechecks its marker before opening', async () => {
+    const source = 'Software.md';
+    const f = await fixture(source);
+    const folder = path.join(f.root, 'Software');
+    await mkdir(folder);
+    const opening = f.nav.open(source);
+    f.host.active.mockReturnValue('Beta.md');
+    await opening;
+    expect(f.host.open).not.toHaveBeenCalled();
+    expect(f.offer.mock.calls[0]?.[1].label).toBe('Open Software');
+    await f.offer.mock.calls[0]![1].run();
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    await f.nav.open(source);
+    await f.mark('Software');
+    await expect(f.offer.mock.calls[1]![1].run()).rejects.toThrow('changed');
+    expect(f.host.open).toHaveBeenCalledOnce();
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it.each(['search', 'competing owners', 'another owner'])('defers the %s dialog after a note switch', async (kind) => {
+    const source = kind === 'another owner' ? 'Software.md' : child;
+    const f = await fixture(source);
+    if (kind === 'another owner') {
+      await f.mark('Software');
+    } else if (kind === 'competing owners') {
+      f.notes.set('Alpha/Alpha.md', note(other));
+    }
+    const opening = f.nav.open(source);
+    f.host.active.mockReturnValue('Beta.md');
+    await opening;
+    expect(f.ask).not.toHaveBeenCalled();
+    expect(f.compare).not.toHaveBeenCalled();
+    expect(f.offer.mock.calls[0]?.[1].label).toBe('Review');
+    await f.offer.mock.calls[0]![1].run();
+    expect(kind === 'search' ? f.ask : f.compare).toHaveBeenCalledOnce();
+    expect(f.scan).not.toHaveBeenCalled();
+    expect(f.host.open).not.toHaveBeenCalled();
+  });
   it('pairs competing notes with their own folders, never remembers a choice', async () => {
     const f = await fixture();
     f.notes.set('Alpha/Alpha.md', note(other));
@@ -289,6 +326,17 @@ describe('Open external folder', () => {
     expect(f.host.open.mock.calls).toEqual([[alpha]]);
     expect(f.compare.mock.calls[0]?.[2].map((row) => row.text)).toEqual([beta, alpha]);
     expect(f.scan).not.toHaveBeenCalled();
+  });
+
+  it('discards a deferred recovery when the search exclusions change before Review', async () => {
+    const f = await fixture(owner);
+    await f.nav.open(owner);
+    f.host.active.mockReturnValue('Beta.md');
+    await f.ask.mock.calls[0]![1]();
+    f.settings.externalRootIgnorePatterns = ['Alpha/'];
+    await expect(f.offer.mock.calls[0]![1].run()).rejects.toThrow('changed');
+    expect(f.host.recover).not.toHaveBeenCalled();
+    expect(f.host.open).not.toHaveBeenCalled();
   });
 
   it('refuses a recovery write after a new known match appears', async () => {
@@ -369,6 +417,29 @@ describe('Open external folder', () => {
     expect(f.host.open.mock.calls).toEqual([[folder]]);
     expect(f.notify).toHaveBeenCalledWith(expect.stringContaining(other));
     expect(await readdir(folder)).toEqual([`${uuid}.exnf`, `${other}.exnf`]);
+  });
+  it.each(['Alpha', 'Backup/Alpha'])('keeps healthy copies inspectable when %s becomes unchecked', async (name) => {
+    const f = await fixture(owner);
+    const expected = await f.mark('Alpha');
+    const backup = await f.mark('Backup/Alpha');
+    f.host.locations.observed(await scanExternalRoot(f.root));
+    const unchecked = path.join(f.root, name);
+    const healthy = unchecked === expected ? backup : expected;
+    await writeFile(path.join(unchecked, 'bad.exnf'), '');
+    await f.nav.open(owner);
+    expect(f.host.open).not.toHaveBeenCalled();
+    const rows = f.compare.mock.calls[0]![2];
+    const problem = rows.find((row) => row.text.includes('Unchecked'));
+    expect(problem?.text).toContain(unchecked);
+    expect(problem?.actions).toEqual([]);
+    await rows.find((row) => row.text === healthy)?.actions[0]?.run();
+    expect(f.host.open.mock.calls).toEqual([[healthy]]);
+    f.host.locations = new FolderLocations(f.app);
+    expect(f.host.locations.known(f.root, uuid)).toEqual(expect.arrayContaining([expected, backup]));
+    await f.nav.open(owner);
+    expect(f.compare).toHaveBeenCalledTimes(2);
+    expect(f.host.open).toHaveBeenCalledOnce();
+    expect(f.scan).toHaveBeenCalledOnce();
   });
   it.each(['Alpha/Other.md', 'Beta.md'])('offers a delayed result after switching to %s, and rechecks the owner on click', async (next) => {
     const f = await fixture();

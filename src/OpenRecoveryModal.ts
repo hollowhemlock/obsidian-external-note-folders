@@ -131,7 +131,7 @@ export class OpenRecoveryModal extends Modal {
 
     if (
       this.input.inherited || this.input.ambiguous || row.folderPath === this.input.plan.expectedFolderPath || row.markerStatus !== 'unmarked'
-      || this.input.plan.activeMatches.length > 0 || this.input.plan.errors.length > 0
+      || row.markerMessage !== null || this.input.plan.activeMatches.length > 0 || this.input.plan.errors.length > 0
     ) {
       actionEl.createSpan({ text: row.markerMessage ?? 'Display only.' });
       return;

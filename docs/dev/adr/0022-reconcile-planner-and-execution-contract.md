@@ -65,6 +65,10 @@ Planner `conflict` rows use these categories:
 
 - `target-bound-to-different-uuid`: derived target has a marker for another UUID
 - `target-unmarked-occupied`: derived target exists without a marker
+- `competing-note-path` applies when another eligible note derives the same
+  destination, even if that note has no UUID. Recheck approved moves before
+  execution and skip new conflicts. Resolving a conflict requires a fresh
+  preview before that move can run.
 - `target-has-malformed-marker`: derived target contains an unreadable or invalid marker
 - `ancestor-bound-folder`: an ancestor of the target path is already a bound folder
 - `descendant-bound-folder`: a descendant of the target path is already a bound folder

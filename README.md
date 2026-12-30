@@ -69,7 +69,7 @@ Reconcile is never automatic. The command builds a dry-run plan first and moves 
 
 ## Commands
 
-- `Assign external folder identifier`: Adds an `exnf` UUID to the active markdown note if one is missing. It never creates or changes external folders.
+- `Assign external folder identifier`: Adds an `exnf` UUID to the active Markdown note if one is missing. It checks the vault for competing paths and bindings above or below the note, even before an external root is configured. It never creates or changes external folders.
 - `Set up external folder`: The recommended one-command workflow. It creates and opens a missing expected folder immediately, confirms before binding an existing unmarked folder, and can explicitly restore one unique imported exact-path marker identity after a complete uniqueness scan.
 - **Open external folder** follows the active note's binding or an enclosing note's binding. Without either, it checks for a matching directory by path. [Open behavior and drift](#open-behavior-and-drift) covers competing locations, missing markers and optional searches. Open never assigns note identity.
 - `Adopt exact-path external folders`: Builds a leaf-first dry-run plan for exact derived-path matches from notes that do not already have `exnf` identity. When exact candidates overlap, only the deepest candidates are eligible, and targets overlapping an already-identified note or marked folder are blocked, so adoption never creates nested identities or bound folders. After confirmation, the command writes `<uuid>.exnf` markers first and note frontmatter second. The legacy command ID remains unchanged so existing hotkeys continue to work.
@@ -77,7 +77,7 @@ Reconcile is never automatic. The command builds a dry-run plan first and moves 
 - `Report external folder drift`: Read-only report that compares current note-derived external folder paths against existing external folders, highlights integrity errors, missing/orphaned/unexpected/occupied paths, and suggests likely matches.
 - `External folder status`: Opens or focuses the shared status tree for the active vault and external root. Defaults to filtering external folders using shared exclusions and repository Git ignore rules. Use the explicit unfiltered rescan for exhaustive external discovery. Inspect exact-path, YAML, and marker evidence; preview adoption or a selected binding repair before confirming. Refresh explicitly to rescan; Cancel retains the previous result. The existing command ID and hotkeys remain unchanged.
 - `Resume folder adoption…`: Lists pending single-folder operations, even when their markers hide them from the unmarked report. Revalidates before resuming. An uncertain rename requires manual inspection of note locations and links before verifying completion.
-- `Reconcile external folders`: Builds a dry-run move plan and, only after explicit confirmation, moves existing bound external folders to their current note-derived paths. It never deletes folders or marker files and stops on first failure.
+- `Reconcile external folders`: Previews moves to current note-derived paths. After confirmation, a competing note blocks only the affected move. Execution stops on the first filesystem failure and never deletes folders or markers.
 - `Migrate legacy marker files`: Builds a dry-run plan that renames legacy fixed `.exnf` markers to `<uuid>.exnf` and executes only after explicit confirmation.
 
 Every report and dry-run plan begins with the absolute active-vault path and configured external-root path. The same context is prepended to its copyable text so captured reports can be traced to the filesystem roots they describe.
@@ -235,20 +235,25 @@ your notes, markers and files unchanged.
   `Software/` directly. If the folder belongs to another note, choose to open
   the folder or that note, or cancel. A missing directory stays missing.
 - **Competing owners or locations.** Compare the notes and verified paths. You
-  can inspect each folder without saving a preference. Resolve the conflict
-  before repairing a binding.
+  can inspect each verified folder without saving a preference. If a known
+  copy becomes unreadable, it stays visible as unchecked and no copy opens
+  automatically. Resolve the conflict before repairing a binding.
 
 When a UUID cannot be located, Open asks before searching the external root.
 Enable **Search automatically for moved folders** to skip the question.
-You can keep editing, follow progress or cancel. If you switch notes, a notice
-offers to open the result. Only one broad scan runs at a time across commands.
+You can keep editing, follow progress or cancel. If you switch notes during
+any lookup, a notice offers to open or review the result when you are ready.
+Only one broad scan runs at a time across commands.
 If another scan is busy, retry when it finishes.
 
 An unresolved search can show exact-name candidates and recovery details.
 A supporting note can start a **Review missing marker** preview for its owner.
 Confirm **Create marker** only after checking the owner, UUID and target.
 Folder creation and candidate adoption require a separate choice from the
-identified note. Use **Report external folder drift** for a broader diagnosis.
+identified note. Before writing, EXNF checks that one note owns the UUID and
+that the chosen destination has no conflicting binding above or below it.
+After changing exclusions, run Open again to get current recovery choices.
+Use **Report external folder drift** for a broader diagnosis.
 
 Detailed behavior lives in
 [`docs/dev/plans/open-external-folder-recovery.md`](docs/dev/plans/open-external-folder-recovery.md)
@@ -901,6 +906,8 @@ New-policy journals retain their inspection scope and known marker evidence. If
 omissions change after a partial write, **Review pending operation** offers updated
 checks for confirmation and resumes the same journal, preserving identity and completed
 effects. Older journals retain their original strict rules without migration.
+If a competing note blocks a move before the rename starts, resolve the
+conflict and use **Resume folder adoption** to retry the confirmed destination.
 An interrupted rename is never blindly repeated. Once the note is at the intended
 destination and links have been checked manually, **I checked links — verify
 completion** validates the binding and finishes the journal without another move.

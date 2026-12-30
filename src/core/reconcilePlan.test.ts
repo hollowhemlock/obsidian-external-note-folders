@@ -10,7 +10,10 @@ import type {
   VaultScanResult
 } from './verify.ts';
 
-import { buildReconcilePlan } from './reconcilePlan.ts';
+import {
+  buildReconcilePlan,
+  checkReconcileNotePaths
+} from './reconcilePlan.ts';
 
 const DIFFERENT_UUID = '123e4567-e89b-42d3-a456-426614174999';
 const MOVE_UUID = '123e4567-e89b-42d3-a456-426614174000';
@@ -19,6 +22,35 @@ const ORPHAN_UUID = '123e4567-e89b-42d3-a456-426614174002';
 const UNAVAILABLE_UUID = '123e4567-e89b-42d3-a456-426614174003';
 
 describe('reconcile planner', () => {
+  it('skips only moves with competing note layouts, including conflicts first seen at confirmation', () => {
+    const root = path.resolve('external-root');
+    const alpha = path.join(root, 'Archive', 'Alpha');
+    const beta = path.join(root, 'Archive', 'Beta');
+    const input = {
+      externalScan: buildExternalScan(root, {
+        bindings: new Map([[MOVE_UUID, alpha], [OK_UUID, beta]]),
+        directories: [alpha, beta]
+      }),
+      mutationSequence: 0,
+      notePaths: ['Alpha.md', 'Beta.md', 'Beta/Research.md'],
+      vaultScan: buildVaultScan(new Map([[MOVE_UUID, 'Alpha.md'], [OK_UUID, 'Beta.md']]))
+    };
+    const competing = [...input.notePaths, 'Alpha/Alpha.md'];
+    const plan = buildReconcilePlan({ ...input, notePaths: competing });
+    expect(plan.hasGlobalErrors).toBe(false);
+    expect(plan.rows).toMatchObject([
+      { kind: 'conflict', notePath: 'Alpha.md', reason: 'competing-note-path' },
+      { kind: 'move', notePath: 'Beta.md' }
+    ]);
+    expect(plan.markdownReport).toContain('Alpha/Alpha.md');
+    expect(plan.summaryText).toContain('1 move(s), 1 conflict(s)');
+
+    const earlier = buildReconcilePlan(input);
+    expect(earlier.rows.map((row) => row.kind)).toEqual(['move', 'move']);
+    expect(checkReconcileNotePaths(earlier.rows, competing, root)).toEqual(plan.rows);
+    expect(checkReconcileNotePaths(plan.rows, input.notePaths, root)).toEqual(plan.rows);
+  });
+
   it('plans moves, already-correct rows, unavailable rows, and orphans', () => {
     const externalRootPath = path.resolve('external-root');
     const plan = buildReconcilePlan({
@@ -37,6 +69,7 @@ describe('reconcile planner', () => {
         ]
       }),
       mutationSequence: 7,
+      notePaths: ['Projects/Alpha.md', 'Projects/Beta.md', 'Projects/Missing.md'],
       vaultScan: buildVaultScan(
         new Map([
           [MOVE_UUID, 'Projects/Alpha.md'],
@@ -90,6 +123,7 @@ describe('reconcile planner', () => {
         ]
       }),
       mutationSequence: 0,
+      notePaths: ['Projects/Alpha.md'],
       vaultScan: buildVaultScan(new Map([[MOVE_UUID, 'Projects/Alpha.md']]))
     });
 
@@ -118,6 +152,7 @@ describe('reconcile planner', () => {
         ]
       }),
       mutationSequence: 0,
+      notePaths: ['Projects/Alpha.md'],
       vaultScan: buildVaultScan(new Map([[MOVE_UUID, 'Projects/Alpha.md']]))
     });
 
@@ -145,6 +180,7 @@ describe('reconcile planner', () => {
         ignorePatterns: ['Projects/Alpha/']
       }),
       mutationSequence: 0,
+      notePaths: ['Projects/Alpha.md'],
       vaultScan: buildVaultScan(new Map([[MOVE_UUID, 'Projects/Alpha.md']]))
     });
 
@@ -174,6 +210,7 @@ describe('reconcile planner', () => {
         ]
       }),
       mutationSequence: 0,
+      notePaths: ['Projects/Alpha.md'],
       vaultScan: buildVaultScan(new Map([[MOVE_UUID, 'Projects/Alpha.md']]))
     });
 
@@ -199,6 +236,7 @@ describe('reconcile planner', () => {
         ]
       }),
       mutationSequence: 0,
+      notePaths: ['Projects/Alpha.md'],
       vaultScan: buildVaultScan(new Map([[MOVE_UUID, 'Projects/Alpha.md']]))
     });
     const descendantPlan = buildReconcilePlan({
@@ -215,6 +253,7 @@ describe('reconcile planner', () => {
         ]
       }),
       mutationSequence: 0,
+      notePaths: ['Projects/Alpha.md'],
       vaultScan: buildVaultScan(new Map([[MOVE_UUID, 'Projects/Alpha.md']]))
     });
 

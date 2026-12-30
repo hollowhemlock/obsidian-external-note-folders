@@ -197,6 +197,43 @@ describe('audit tab session', () => {
     expect(session.model?.stale).toBe(true);
     expect(host.status).toHaveBeenLastCalledWith(expect.stringContaining('Results are stale.'), false);
   });
+  it.each(['external root', 'vault root', 'exclusions', 'templates'])('drops a deferred unfiltered refresh after changing the %s', async (field) => {
+    const { host, snapshot } = fixture();
+    const context = host.scanContext();
+    const configuration = { ignorePatterns: [] as string[], templatePatterns: [] as string[] };
+    const gate = Promise.withResolvers<undefined>();
+    const busy = { message: 'Searching for Alpha', settled: gate.promise };
+    const busyScan = vi.fn(() => undefined as typeof busy | undefined);
+    const session = new AuditSession({
+      ...host,
+      busyScan,
+      configuration: (): typeof configuration => configuration,
+      scanContext: (): typeof context => ({ ...context })
+    });
+    snapshot.statusScanMode = 'unfiltered';
+    await session.refresh('unfiltered');
+    busyScan.mockReturnValue(busy);
+    await session.refreshAfterMutation('unfiltered');
+    if (field === 'external root') {
+      context.externalRoot = path.resolve('new-external');
+    } else if (field === 'vault root') {
+      context.vaultRoot = path.resolve('new-vault');
+    } else if (field === 'exclusions') {
+      configuration.ignorePatterns.push('Archive/');
+    } else {
+      configuration.templatePatterns.push('Templates/');
+    }
+    busyScan.mockReturnValue(undefined);
+    gate.resolve(undefined);
+    await gate.promise;
+    expect(host.scan).toHaveBeenCalledTimes(1);
+    expect(session.snapshot).toBe(snapshot);
+    expect(session.model?.stale).toBe(true);
+    expect(host.status).toHaveBeenLastCalledWith(expect.stringMatching(/stale.*changed/u), false);
+    await session.refresh();
+    expect(host.scan).toHaveBeenCalledTimes(2);
+    expect(host.scan).toHaveBeenLastCalledWith(expect.objectContaining({ statusScanMode: 'filtered' }));
+  });
   it('preserves diagnostics while a competing scan is busy and never retries a declined request', async () => {
     const { host } = fixture();
     const gate = Promise.withResolvers<undefined>();
