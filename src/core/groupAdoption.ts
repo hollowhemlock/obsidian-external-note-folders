@@ -6,7 +6,10 @@ import type { AuditSnapshot } from './auditTypes.ts';
 
 import { isIntentionalExclusion } from './adoptionPolicy.ts';
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
-import { logicalNoteIdentity } from './identifiedNoteTargets.ts';
+import {
+  logicalNoteIdentity,
+  tryExternalIdentity
+} from './identifiedNoteTargets.ts';
 import { navigationOwnerPaths } from './navigationOwnerPaths.ts';
 import { assertDistinctBindingPaths } from './notePathConflict.ts';
 import {
@@ -179,7 +182,7 @@ function inheritanceWarnings(scan: AuditSnapshot, source: null | string, destina
     if (entry.hasExnf || entry.relativePath === source || !entry.relativePath.endsWith('.md') || entry.relativePath.includes('\\')) {
       return false;
     }
-    const { enclosing } = navigationOwnerPaths(entry.relativePath);
+    const { enclosing } = navigationOwnerPaths(entry.relativePath, [source, destination], scan.externalRoot);
     return enclosing.includes(source) && !enclosing.includes(destination);
   });
   return supporting
@@ -240,22 +243,19 @@ function validateReservedTargets(
     targets.push(deriveExternalFolderPath(selectedPath, scan.externalRoot));
   }
   for (const entry of scan.notes) {
-    if (entry.relativePath === selectedPath) {
+    if (entry.relativePath === selectedPath || !entry.relativePath.endsWith('.md')) {
       continue;
     }
-    let target: string;
-    let candidate: string;
-    try {
-      candidate = logicalNoteIdentity(entry.relativePath);
-      target = deriveExternalFolderPath(entry.relativePath, scan.externalRoot);
-    } catch {
-      continue;
-    }
-    if (entry.hasExnf && (targets.some((other) => pathsOverlap(target, other)) || logicalTargets.some((other) => pathsOverlap(candidate, other)))) {
+    const candidate = logicalNoteIdentity(entry.relativePath);
+    const target = tryExternalIdentity(entry.relativePath, scan.externalRoot);
+    if (
+      entry.hasExnf
+      && (logicalTargets.some((other) => pathsOverlap(candidate, other)) || (target !== null && targets.some((other) => pathsOverlap(target, other))))
+    ) {
       throw new Error(`Identified or invalid note reserves this branch: ${entry.relativePath}`);
     }
     if (
-      normalizePathForIdentity(target).startsWith(normalizePathForIdentity(folderPath) + path.sep)
+      target?.startsWith(normalizePathForIdentity(folderPath) + path.sep)
       || candidate.startsWith(logical + path.sep)
     ) {
       descendants.push(entry.relativePath);

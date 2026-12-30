@@ -43,7 +43,9 @@ whether exact-name candidate folders were available for adoption.
 
 1. Resolve the active Markdown note and its eligible folder notes using
    [ADR-0015](0015-external-folder-path-derivation.md). Check both supported
-   layouts. A direct binding takes priority over an enclosing binding. When
+   layouts. Compare in-memory vault paths for aliases introduced by
+   sanitization or shortening. Read only the relevant candidates.
+   A direct binding takes priority over an enclosing binding. When
    multiple notes claim the same target, compare their verified locations
    and allow a one-time choice. A layout preference cannot resolve ownership.
 2. An enclosing binding wins over a supporting note's matching directory.
@@ -69,6 +71,8 @@ whether exact-name candidate folders were available for adoption.
 5. Ask before searching for an unresolved UUID by default. Automatic search
    skips the question. A malformed marker, conflicting legacy marker or
    unchecked remembered location still permits searching for a verified copy.
+   The same applies to an occupied or overlong expected path. Require explicit
+   inspection of a verified copy while the expected path remains unchecked.
    Close the owner comparison when starting a search. Keep the editor usable
    and show progress and Cancel.
    At most one broad external scan may run across commands and tabs. Report

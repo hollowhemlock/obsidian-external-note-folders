@@ -13,7 +13,8 @@ export interface IdentifiedNoteConflict {
 }
 
 export interface IdentifiedNoteTarget {
-  identity: string;
+  identified: boolean;
+  identity: null | string;
   logicalIdentity: string;
   message: string;
 }
@@ -23,7 +24,10 @@ export function buildExistingIdentifiedNoteTargets(
   externalRootPath: string,
   excludedNotePath?: string
 ): IdentifiedNoteTarget[] {
-  const uuidByNotePath = new Map<string, string>();
+  const uuidByNotePath = new Map<string, null | string>();
+  for (const issue of vaultScan.invalidFrontmatter) {
+    uuidByNotePath.set(issue.location, null);
+  }
   for (const [uuid, notePath] of vaultScan.bindings) {
     uuidByNotePath.set(notePath, uuid);
   }
@@ -35,18 +39,15 @@ export function buildExistingIdentifiedNoteTargets(
 
   const targets: IdentifiedNoteTarget[] = [];
   for (const [notePath, uuid] of [...uuidByNotePath.entries()].sort(([left], [right]) => left.localeCompare(right))) {
-    if (notePath === excludedNotePath) {
+    if (notePath === excludedNotePath || !notePath.endsWith('.md')) {
       continue;
     }
-    try {
-      targets.push({
-        identity: identifiedTargetIdentity(notePath, externalRootPath),
-        logicalIdentity: logicalNoteIdentity(notePath),
-        message: `note ${notePath} (${uuid})`
-      });
-    } catch {
-      // Invalid identified note paths are reported by vault verification and cannot reserve a derived target.
-    }
+    targets.push({
+      identified: uuid !== null,
+      identity: tryExternalIdentity(notePath, externalRootPath),
+      logicalIdentity: logicalNoteIdentity(notePath),
+      message: `note ${notePath} (${uuid ?? 'invalid or unchecked identity'})`
+    });
   }
   return targets;
 }
@@ -62,13 +63,15 @@ export function findIdentifiedNoteConflict(
     return { message: `Derived external folder path is already reserved by ${exact.message}.`, reason: 'target-already-identified' };
   }
   const ancestor = identifiedNoteTargets.find((target) =>
-    isDescendantIdentity(targetIdentity, target.identity) || (logical !== undefined && isDescendantIdentity(logical, target.logicalIdentity))
+    (target.identity !== null && isDescendantIdentity(targetIdentity, target.identity))
+    || (logical !== undefined && isDescendantIdentity(logical, target.logicalIdentity))
   );
   if (ancestor) {
     return { message: `Identified ancestor note reserves a folder containing this target: ${ancestor.message}`, reason: 'ancestor-identified-note' };
   }
   const descendant = identifiedNoteTargets.find((target) =>
-    isDescendantIdentity(target.identity, targetIdentity) || (logical !== undefined && isDescendantIdentity(target.logicalIdentity, logical))
+    (target.identity !== null && isDescendantIdentity(target.identity, targetIdentity))
+    || (logical !== undefined && isDescendantIdentity(target.logicalIdentity, logical))
   );
   return descendant
     ? { message: `Identified descendant note reserves a folder inside this target: ${descendant.message}`, reason: 'descendant-identified-note' }
@@ -85,16 +88,24 @@ export function overlappingNotePaths(notePath: string, paths: readonly string[],
   const target = identifiedTargetIdentity(notePath, root);
   const logical = logicalNoteIdentity(notePath);
   return paths.filter((candidate) => {
-    if (candidate === notePath) {
+    if (candidate === notePath || !candidate.endsWith('.md')) {
       return false;
     }
-    try {
-      return identitiesOverlap(logical, logicalNoteIdentity(candidate)) || identitiesOverlap(target, identifiedTargetIdentity(candidate, root));
-    } catch {
-      // An unsupported note cannot reserve a derived path.
-      return false;
+    if (identitiesOverlap(logical, logicalNoteIdentity(candidate))) {
+      return true;
     }
+    const other = tryExternalIdentity(candidate, root);
+    return other !== null && identitiesOverlap(target, other);
   });
+}
+
+/** A synced note can reserve its vault branch even when this device cannot mirror it. */
+export function tryExternalIdentity(notePath: string, root: string): null | string {
+  try {
+    return identifiedTargetIdentity(notePath, root);
+  } catch {
+    return null;
+  }
 }
 
 /** Assign can run before a device has an external root. */

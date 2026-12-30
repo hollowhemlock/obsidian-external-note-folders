@@ -42,6 +42,13 @@ function fixture(): Parameters<typeof buildMarkerRepairPlan>[0] {
   };
 }
 describe('missing marker repair plans', () => {
+  it('blocks a repair over an identified child without a supported local path', () => {
+    const input = fixture();
+    const notePath = `Alpha/${'123456789012/'.repeat(20)}Research.md`;
+    const child = { identity: { kind: 'valid' as const, uuid: '223e4567-e89b-42d3-a456-426614174000' }, notePath };
+    expect(buildMarkerRepairPlan({ ...input, notes: [...input.notes, child] }).errors.join(' ')).toContain(notePath);
+  });
+
   it('retains a shortened parent reservation and distinguishes known nested markers from duplicate UUIDs', () => {
     const externalRootPath = path.resolve('/Backups', 'x'.repeat(100));
     const name = 'a'.repeat(233 - externalRootPath.length);

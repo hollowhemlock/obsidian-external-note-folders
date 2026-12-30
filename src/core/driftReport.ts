@@ -63,7 +63,13 @@ export function buildDriftReport(vaultScan: VaultScanResult, externalScan: Exter
     const ignoreMatcher = buildExternalRootIgnoreMatcher(externalScan.rootPath, externalScan.ignorePatterns);
 
     for (const [uuid, notePath] of sortEntries(vaultScan.bindings)) {
-      const expectedFolderPath = deriveExternalFolderPath(notePath, externalScan.rootPath);
+      let expectedFolderPath: string;
+      try {
+        expectedFolderPath = deriveExternalFolderPath(notePath, externalScan.rootPath);
+      } catch {
+        // Verify includes the note and derivation failure in this report's errors.
+        continue;
+      }
       const expectedExternalFolder = toExternalRelativeDisplayPath(externalScan.rootPath, expectedFolderPath);
       const actualFolderPath = externalScan.bindings.get(uuid);
 

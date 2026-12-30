@@ -10,12 +10,36 @@ import type {
   VaultScanResult
 } from './verify.ts';
 
+import { buildDriftReport } from './driftReport.ts';
 import { buildVerifyReport } from './verify.ts';
 
 const OTHER_UUID = '123e4567-e89b-42d3-a456-426614174001';
 const VALID_UUID = '123e4567-e89b-42d3-a456-426614174000';
 
 describe('verify report builder', () => {
+  it('reports an unsupported path without losing the remaining classifications', () => {
+    const child = `Alpha/${'123456789012/'.repeat(20)}Research.md`;
+    const vault: VaultScanResult = { bindings: new Map([[OTHER_UUID, 'Beta.md'], [VALID_UUID, child]]), duplicatePaths: new Map(), invalidFrontmatter: [] };
+    const external: ExternalScanResult = {
+      accessErrors: [],
+      bindings: new Map(),
+      directories: [],
+      duplicatePaths: new Map(),
+      ignoredDirectories: [],
+      ignoreErrors: [],
+      ignorePatterns: [],
+      malformedMarkers: [],
+      rootPath: path.resolve('external'),
+      skippedDirectories: []
+    };
+    const verify = buildVerifyReport(vault, external);
+    expect(verify.errors).toEqual([expect.stringContaining(child)]);
+    expect(verify.unavailableRows.map((row) => row.notePath)).toEqual(['Beta.md']);
+    const drift = buildDriftReport(vault, external);
+    expect(drift.errors).toEqual(verify.errors);
+    expect(drift.missingRows.map((row) => row.notePath)).toEqual(['Beta.md']);
+  });
+
   it('reports empty scans without warnings or integrity errors', () => {
     const report = buildVerifyReport({
       bindings: new Map(),

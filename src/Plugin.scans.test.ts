@@ -25,6 +25,7 @@ import { ExternalScanBusyError } from './obsidian/ExternalScanCoordinator.ts';
 import { Plugin } from './Plugin.ts';
 
 interface Commands {
+  buildExactPathAdoptionAnalysis: () => Promise<{ plan: AdoptionPlan }>;
   groupAdoption: { host: GroupAdoptionHost };
   isMutationInProgress: boolean;
   mutationActivitySequence: number;
@@ -40,6 +41,23 @@ interface Commands {
 
 // ADR-0012 and ADR-0025 require the command adapters to share reservations and verified locations.
 describe('scan and navigation coordination', () => {
+  it.each(['Draft.md', 'Target/Target.md'])('isolates malformed frontmatter at %s during exact adoption', async (draft) => {
+    const root = await realpath('test/fixtures/fixture/external-root/drift-report/basic-drift-matrix/Occupied');
+    const app = {
+      vault: {
+        adapter: { read: async (note: string) => note === draft ? '---\n# draft\n' : 'plain text' },
+        getMarkdownFiles: () => [{ path: draft }, { path: 'Target.md' }]
+      }
+    } as unknown as App;
+    const plugin = new Plugin(app, {} as PluginManifest);
+    plugin.settings = { ...plugin.settings, externalRootPath: root };
+    const commands = plugin as unknown as Commands;
+    const { plan } = await commands.buildExactPathAdoptionAnalysis();
+    expect(plan.hasGlobalErrors).toBe(false);
+    expect(plan.warnings.join(' ')).toContain(draft);
+    expect(plan.rows).toMatchObject([{ kind: draft === 'Draft.md' ? 'adopt' : 'blocked-note', notePath: 'Target.md' }]);
+  });
+
   it.each(['adoption', 'migration'])('rejects confirmed %s without invalidating a running Status scan', async (command) => {
     const app = { vault: { getMarkdownFiles: () => [] } } as unknown as App;
     const commands = new Plugin(app, {} as PluginManifest) as unknown as Commands;
@@ -72,7 +90,8 @@ describe('scan and navigation coordination', () => {
     const app = {
       vault: {
         adapter: { read: async () => `---\nexnf: ${uuid}\n---\n` },
-        getAbstractFileByPath: () => null
+        getAbstractFileByPath: () => null,
+        getMarkdownFiles: () => [getActiveFile()]
       },
       workspace: { getActiveFile, getLeavesOfType: () => [] }
     } as unknown as App;

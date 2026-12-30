@@ -68,7 +68,11 @@ Read eligible note identities through the vault adapter for preview and
 preflight. Before each marker or frontmatter write, including retries, check
 the selected note, overlapping vault paths, and current marker topology.
 Compare the vault hierarchy even if shortening changed an external path
-component. Resume also checks for another owner of any saved UUID.
+component or the local path length limit prevents deriving a target.
+Invalid identifiers, unreadable notes and malformed YAML reserve the affected
+branch without claiming a verified UUID. Report these issues in the preview
+and keep unrelated rows eligible. Resume still requires a complete ownership
+check for previously saved UUIDs.
 
 Only root-level scan failures and invalid ignore settings remain global blockers.
 Existing unrelated vault identities, external markers, malformed markers,

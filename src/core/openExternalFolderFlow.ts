@@ -7,6 +7,7 @@ export type ExpectedExternalFolderState =
   | { folderPath: string; kind: 'marker-conflict'; markerPath: string; message: string }
   | { folderPath: string; kind: 'mismatched-marker'; markerUuid: string }
   | { folderPath: string; kind: 'missing' }
+  | { folderPath: string; kind: 'unchecked'; message: string }
   | { folderPath: string; kind: 'unmarked' };
 
 export type InitialOpenExternalFolderAction =

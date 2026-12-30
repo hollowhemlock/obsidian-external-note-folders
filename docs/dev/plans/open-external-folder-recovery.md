@@ -13,7 +13,8 @@ The status window has its own adoption workflow.
 2. Check the active note and its alternate layout, then eligible ancestor
    layouts when needed. For `Alpha/Research.md`, either `Alpha.md` or
    `Alpha/Alpha.md` can supply the enclosing binding. Compare competing owners
-   without choosing a default. Show each note with its verified locations.
+   without choosing a default. Include different names that derive the same
+   folder. Show each note with its verified physical locations.
    A choice lasts one invocation and permits no repairs. Dismiss the comparison
    when starting a search for a selected owner so editing remains available.
 3. Without an owner, check only the note's exact mirrored directory. Open an
@@ -27,6 +28,9 @@ The status window has its own adoption workflow.
    not establish absence or clear conflicts. A completed repair preview can
    reveal another copy even when the repair is rejected. A marker at the
    root counts as a conflict and cannot serve as a launch destination.
+   If a file occupies the expected path or the local root leaves too little
+   space for the full path, allow search and explicit inspection of verified
+   copies. Suppress automatic launch and writes while uncertainty remains.
 5. An enclosing binding takes priority over a matching child directory.
    Check the exact child path for the notice without delaying the verified
    launch. **Show enclosing folder notices** defaults on. Turning it off

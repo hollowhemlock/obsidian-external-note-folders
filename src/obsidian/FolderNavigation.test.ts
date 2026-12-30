@@ -319,6 +319,38 @@ describe('Open external folder', () => {
     expect(f.compare).toHaveBeenCalledTimes(2);
     expect(f.scan).not.toHaveBeenCalled();
   });
+  it('does not silently follow one sanitized alias when two notes claim the same destination', async () => {
+    const f = await fixture();
+    f.notes.set('Alpha..md', note(other));
+    const first = await f.mark('Alpha');
+    const second = await f.mark('Archive/Alpha', other);
+    f.host.locations.checked(f.root, other, second, true);
+    await f.nav.open(child);
+    const rows = f.compare.mock.calls[0]![2];
+    expect(rows.map((row) => row.text)).toEqual(expect.arrayContaining([`${owner} → ${first}`, `Alpha..md → ${second}`]));
+    expect(f.host.open).not.toHaveBeenCalled();
+    expect(f.scan).not.toHaveBeenCalled();
+    f.notes.delete('Alpha..md');
+    await expect(rows.find((row) => row.text.includes(second))!.actions[0]!.run()).rejects.toThrow('changed');
+    expect(f.host.open).not.toHaveBeenCalled();
+  });
+  it('distinguishes physical directories with equivalent Unicode names when comparing owners', async () => {
+    const f = await fixture();
+    f.notes.set('Alpha/Alpha.md', note(other));
+    const first = await f.mark('Café');
+    const second = await f.mark('Café'.normalize('NFD'), other);
+    f.host.locations.checked(f.root, uuid, first, true);
+    f.host.locations.checked(f.root, other, second, true);
+    await f.nav.open(child);
+    const rows = f.compare.mock.calls[0]![2].filter((row) => row.text.includes(' → '));
+    const distinct = (await readdir(f.root)).length === 2;
+    expect(rows).toHaveLength(distinct ? 2 : 1);
+    for (const row of rows) {
+      await row.actions[0]!.run();
+    }
+    expect(f.host.open.mock.calls).toEqual(distinct ? [[first], [second]] : [[first]]);
+    expect(f.scan).not.toHaveBeenCalled();
+  });
   it.each([true, false])('closes the owner comparison before a background search, automatic search %s', async (automatic) => {
     const f = await fixture();
     f.settings.automaticFolderSearch = automatic;
@@ -619,6 +651,81 @@ describe('Open external folder', () => {
     expect(f.host.open).not.toHaveBeenCalled();
     expect(f.write).not.toHaveBeenCalled();
     expect(new FolderLocations(f.app).known(f.root, uuid)).toEqual([folder]);
+  });
+  it.each([false, true])('allows a read-only search with an occupied expected path (automatic = %s)', async (automatic) => {
+    const f = await fixture(owner);
+    f.settings.automaticFolderSearch = automatic;
+    const occupied = path.join(f.root, 'Alpha');
+    await writeFile(occupied, 'ordinary file');
+    const moved = await f.mark('Archive/Alpha');
+    await f.nav.open(owner);
+    if (!automatic) {
+      expect(f.scan).not.toHaveBeenCalled();
+      const [prompt, search, repair] = f.ask.mock.calls[0]!;
+      expect(prompt.unchecked.join(' ')).toContain(occupied);
+      expect(repair).toBeUndefined();
+      await search();
+    }
+    expect(f.scan).toHaveBeenCalledOnce();
+    expect(f.host.open).not.toHaveBeenCalled();
+    const rows = f.compare.mock.calls[0]![2];
+    expect(rows.find((row) => row.text.includes(occupied))?.actions).toEqual([]);
+    await rows.find((row) => row.text === moved)!.actions[0]!.run();
+    expect(f.host.open.mock.calls).toEqual([[moved]]);
+    expect(f.write).not.toHaveBeenCalled();
+  });
+  it('blocks candidate adoption when the expected path cannot be checked', async () => {
+    const f = await fixture(owner);
+    f.settings.automaticFolderSearch = true;
+    await writeFile(path.join(f.root, 'Alpha'), 'ordinary file');
+    await mkdir(path.join(f.root, 'Archive', 'Alpha'), { recursive: true });
+    await f.nav.open(owner);
+    const [plan, actions] = f.host.recover.mock.calls[0]!;
+    expect(plan).toMatchObject({ canAdoptExpected: false, canCreateExpected: false, errors: [expect.stringContaining('occupied')] });
+    await expect(actions.validate()).rejects.toThrow('occupied');
+    expect(f.host.open).not.toHaveBeenCalled();
+  });
+  it('keeps an unsafe expected path unavailable while inspecting a verified cached copy', async () => {
+    const f = await fixture('..Backup.md');
+    f.notes.set('..Backup.md', note());
+    const unsafe = await f.mark('..Backup');
+    const safe = await f.mark('Archive/Alpha');
+    f.host.locations.checked(f.root, uuid, safe, true);
+    await f.nav.open('..Backup.md');
+    expect(f.host.open).not.toHaveBeenCalled();
+    const rows = f.compare.mock.calls[0]![2];
+    expect(rows.find((row) => row.text.includes(unsafe))?.actions).toEqual([]);
+    await rows.find((row) => row.text === safe)!.actions[0]!.run();
+    expect(f.host.open.mock.calls).toEqual([[safe]]);
+    expect(f.scan).not.toHaveBeenCalled();
+    expect(f.host.repair).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+  });
+  it('offers a verified cached copy when the owner path cannot fit this device root', async () => {
+    const deep = `${'123456789012/'.repeat(19)}Alpha.md`;
+    const f = await fixture(deep);
+    f.notes.set(deep, note());
+    const moved = await f.mark('Archive/Alpha');
+    f.host.locations.checked(f.root, uuid, moved, true);
+    await f.nav.open(deep);
+    expect(f.host.open).not.toHaveBeenCalled();
+    expect(f.scan).not.toHaveBeenCalled();
+    const rows = f.compare.mock.calls[0]![2];
+    expect(rows.find((row) => row.text.includes('exceeds'))?.actions).toEqual([]);
+    await rows.find((row) => row.text === moved)!.actions[0]!.run();
+    expect(f.host.open.mock.calls).toEqual([[moved]]);
+    expect(f.write).not.toHaveBeenCalled();
+  });
+  it('keeps extra marker warnings after opening from an overlong supporting path', async () => {
+    const deep = `Alpha/${'123456789012/'.repeat(19)}Research.md`;
+    const f = await fixture(deep);
+    f.settings.showInheritedNotices = false;
+    const folder = await f.mark('Alpha');
+    await f.mark('Alpha', other);
+    await f.nav.open(deep);
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    expect(f.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(other));
+    expect(f.scan).not.toHaveBeenCalled();
   });
   it.each(['Alpha/Other.md', 'Beta.md'])('offers a delayed result after switching to %s, and rechecks the owner on click', async (next) => {
     const f = await fixture();

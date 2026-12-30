@@ -111,6 +111,53 @@ describe('reconcile planner', () => {
     ]);
   });
 
+  it.each(['same folder', 'descendant'])('protects a blocked binding in the %s of another move', (position) => {
+    const input = moveCandidates();
+    const { bindings, directories, rootPath } = input.externalScan;
+    const source = bindings.get(OK_UUID)!;
+    const protectedFolder = position === 'same folder' ? source : path.join(source, 'Inside');
+    const unrelated = path.join(rootPath, 'Other');
+    bindings.set(MOVE_UUID, protectedFolder);
+    bindings.set(UNAVAILABLE_UUID, unrelated);
+    directories.push(protectedFolder, unrelated);
+    input.vaultScan.bindings.set(UNAVAILABLE_UUID, 'Gamma.md');
+    input.vaultScan.bindings.set(DIFFERENT_UUID, 'Alpha/Alpha.md');
+    input.notePaths.push('Gamma.md', 'Alpha/Alpha.md');
+
+    const plan = buildReconcilePlan(input);
+    expect(plan.rows).toContainEqual(expect.objectContaining({ kind: 'conflict', notePath: 'Alpha.md', reason: 'competing-note-path' }));
+    expect(plan.rows).toContainEqual(expect.objectContaining({ kind: 'conflict', notePath: 'Beta.md', reason: 'overlapping-source' }));
+    expect(plan.rows.filter((row) => row.kind === 'move').map((row) => row.notePath)).toEqual(['Gamma.md']);
+    expect(plan.markdownReport).toContain(MOVE_UUID);
+  });
+
+  it('blocks a newly claimed source and a destination with a missing reserved descendant on confirmation', () => {
+    const input = moveCandidates();
+    const { bindings, rootPath } = input.externalScan;
+    bindings.set(DIFFERENT_UUID, bindings.get(OK_UUID)!);
+    const plan = buildReconcilePlan(input);
+    expect(plan.rows.filter((row) => row.kind === 'move')).toHaveLength(2);
+    input.vaultScan.bindings.set(DIFFERENT_UUID, 'Gamma.md');
+    input.vaultScan.bindings.set(UNAVAILABLE_UUID, 'Alpha/Research.md');
+    input.notePaths.push('Gamma.md', 'Alpha/Research.md');
+    expect(checkReconcileNotePaths(plan.rows, input.notePaths, rootPath, input.vaultScan)).toMatchObject([
+      { kind: 'conflict', notePath: 'Alpha.md', reason: 'reserved-target' },
+      { kind: 'conflict', notePath: 'Beta.md', reason: 'overlapping-source' },
+      { kind: 'orphan', uuid: DIFFERENT_UUID }
+    ]);
+  });
+
+  it('keeps the logical branch reserved even when a synced descendant has no local path', () => {
+    const input = moveCandidates();
+    const deep = `Alpha/${'123456789012/'.repeat(20)}Child.md`;
+    input.vaultScan.bindings.set(UNAVAILABLE_UUID, deep);
+    input.notePaths.push(deep);
+    const plan = buildReconcilePlan(input);
+    expect(plan.rows).toContainEqual(expect.objectContaining({ kind: 'conflict', notePath: deep, reason: 'target-outside-root' }));
+    expect(plan.rows).toContainEqual(expect.objectContaining({ kind: 'conflict', notePath: 'Alpha.md', reason: 'reserved-target' }));
+    expect(plan.rows).toContainEqual(expect.objectContaining({ kind: 'move', notePath: 'Beta.md' }));
+  });
+
   it('checks unrelated notes once per confirmation even when multiple moves need checking', () => {
     const input = moveCandidates();
     const plan = buildReconcilePlan(input);

@@ -268,7 +268,7 @@ export class GroupAdoptionController {
     const binding = repairBinding(snapshot, folder);
     const content = await this.readNote(binding.note);
     const externalPlan = direction === 'external'
-      ? buildExternalRepair(snapshot, folder, sequence, this.host.settings().externalRootIgnorePatterns)
+      ? await this.checkExternalMove(snapshot, folder, sequence)
       : undefined;
     if (this.disposed) {
       return;
@@ -391,7 +391,8 @@ export class GroupAdoptionController {
           if (this.disposed || sequence !== this.host.sequence()) {
             throw new Error('Plan is stale. Open a fresh preview.');
           }
-          const fresh = buildExternalRepair(await this.scan(control), folder, sequence, this.host.settings().externalRootIgnorePatterns);
+          const current = await this.scan(control);
+          const fresh = await this.checkExternalMove(current, folder, sequence);
           if (JSON.stringify(fresh.rows) !== JSON.stringify(externalPlan.rows) || await this.readNote(binding.note) !== content) {
             throw new Error('Evidence changed. Open a fresh preview.');
           }
@@ -399,6 +400,7 @@ export class GroupAdoptionController {
             throw new Error('Plugin unloaded before repair.');
           }
           const result = await executeReconcilePlan({
+            currentOwners: current.vault.bindings.keys(),
             journalRootPath: buildJournalRootPath({ configDir: this.app.vault.configDir, pluginId: this.pluginId, vaultRootPath: this.roots().vault }),
             plan: fresh
           });
@@ -606,6 +608,17 @@ export class GroupAdoptionController {
     if (plan.sourcePath) {
       assertBindingNoteAllowed(plan.sourcePath, patterns);
     }
+  }
+
+  private async checkExternalMove(snapshot: AuditSnapshot, folder: string, sequence: number): Promise<ReturnType<typeof buildExternalRepair>> {
+    const plan = buildExternalRepair(snapshot, folder, sequence, this.host.settings().externalRootIgnorePatterns);
+    const move = plan.rows[0];
+    if (move?.kind !== 'move') {
+      throw new Error('No verified move is available.');
+    }
+    await this.host.assertNoKnownConflict?.(plan.externalRootPath, move.sourcePath, move.uuid);
+    await this.host.assertNoKnownConflict?.(plan.externalRootPath, move.targetPath);
+    return plan;
   }
 
   private confirmResumeScope(plan: GroupAdoptionPlan, checked: AdoptionInspectionPolicy, confirmed?: AdoptionInspectionPolicy): void {

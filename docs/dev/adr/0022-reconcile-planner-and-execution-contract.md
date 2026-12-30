@@ -69,6 +69,14 @@ Planner `conflict` rows use these categories:
   destination, including two different UUIDs in the two folder-note layouts.
   Verify and drift still report this collision. Reconcile indexes eligible
   paths by destination once per check and skips only the affected moves.
+- `overlapping-source` protects another binding at, above or below a
+  proposed source, even when its own row cannot move. Recheck markers at
+  the source immediately before a rename.
+- `reserved-target` covers another note's enclosing or nested claim,
+  including a synced path that cannot be mirrored on this device.
+- `known-marker-conflict` covers conflicting or unchecked remembered
+  markers and changes to exclusions. Recheck these paths for preview and
+  confirmation. A filtered scan cannot disprove an earlier observation.
 - `note-ownership-changed` applies if a fresh vault read at confirmation
   cannot verify the original note path and unique UUID owner. Only approved
   moves are eligible. Resolving a conflict requires a fresh preview.
@@ -77,7 +85,7 @@ Planner `conflict` rows use these categories:
 - `descendant-bound-folder`: a descendant of the target path is already a bound folder
 - `source-missing`: the current bound source folder is missing from the snapshot
 - `source-outside-root`: source path fails root-boundary validation
-- `target-outside-root`: target path fails root-boundary validation
+- `target-outside-root` covers a path outside the root or one that cannot be derived locally.
 
 Per-move conflicts skip only the affected move. They do not abort the entire dry-run plan. This
 refines ADR-0013: ancestor and descendant marker collisions are execution-blocking conflicts for

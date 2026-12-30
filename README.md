@@ -77,7 +77,7 @@ Reconcile is never automatic. The command builds a dry-run plan first and moves 
 - `Report external folder drift`: Read-only report that compares current note-derived external folder paths against existing external folders, highlights integrity errors, missing/orphaned/unexpected/occupied paths, and suggests likely matches.
 - `External folder status`: Opens or focuses the shared status tree for the active vault and external root. Defaults to filtering external folders using shared exclusions and repository Git ignore rules. Use the explicit unfiltered rescan for exhaustive external discovery. Inspect exact-path, YAML, and marker evidence; preview adoption or a selected binding repair before confirming. Refresh explicitly to rescan; Cancel retains the previous result. The existing command ID and hotkeys remain unchanged.
 - `Resume folder adoption…`: Lists pending single-folder operations, even when their markers hide them from the unmarked report. Revalidates before resuming. An uncertain rename requires manual inspection of note locations and links before verifying completion.
-- `Reconcile external folders`: Previews moves to current note-derived paths. After confirmation, EXNF rechecks each owner and skips moves whose note was renamed, lost its UUID or shares a destination with another note. Execution stops on the first filesystem failure and never deletes folders or markers.
+- `Reconcile external folders`: Previews moves to current note-derived paths. After confirmation, EXNF rechecks each owner and skips moves whose note was renamed, lost its UUID or shares a destination with another note. It also skips a move that would carry another binding or conflict with a remembered marker. Execution stops on the first filesystem failure and never deletes folders or markers.
 - `Migrate legacy marker files`: Builds a dry-run plan that renames legacy fixed `.exnf` markers to `<uuid>.exnf` and executes only after explicit confirmation.
 
 Every report and dry-run plan begins with the absolute active-vault path and configured external-root path. The same context is prepended to its copyable text so captured reports can be traced to the filesystem roots they describe.
@@ -236,7 +236,8 @@ your notes, markers and files unchanged.
 - **Unbound note with no enclosing binding.** `Software.md` can open an unmarked
   `Software/` directly. If the folder belongs to another note, choose to open
   the folder or that note, or cancel. A missing directory stays missing.
-- **Competing owners or locations.** Compare the notes and verified paths. You
+- **Competing owners or locations.** Compare the notes and verified paths, including
+  differently named notes that resolve to the same folder. You
   can inspect each verified folder without saving a preference. If a known
   copy becomes unreadable, it stays visible as unchecked and no copy opens
   automatically. A marker at the external root counts as conflict evidence.
@@ -335,7 +336,10 @@ This setting applies to all plugin note scans and mutation preflights, separatel
 from external-folder ignore settings. Refresh **External folder status** after
 changing it. Scan details and exports disclose the configured patterns and count
 of excluded files or directory subtrees; coverage refers to eligible notes only.
-Ordinary unreadable or malformed notes still restrict adoption. Changing the
+For exact-path adoption, an unreadable note or invalid identity reserves its
+branch. EXNF reports it and keeps unrelated safe matches available. An
+identified note still reserves its branch when this device cannot fit its
+external path. Changing the
 patterns invalidates previews; legacy group-adoption recovery requires restoring
 its original patterns. Removing a pattern restores normal checks for those notes.
 Standalone audit commands continue to scan all notes by default.
@@ -367,7 +371,7 @@ Standalone audit commands continue to scan all notes by default.
 | A marker is malformed, unreadable, or conflicts with a legacy marker | Stops automatic opening of the affected destination. | Reported as an integrity issue. | [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
 | Same UUID is bound somewhere else | Opens one verified location. Known duplicate locations always require a manual choice, even when one path is expected. | Reports drift or duplicate identities. | [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
 | Marker has no matching vault note | An unbound note cannot use the marker to infer ownership. Review External folder status. | Reported as an orphan bound folder. | [ADR-0008](docs/dev/adr/0008-no-reverse-reconciliation.md) |
-| External root or expected path is inaccessible, outside root, or crosses a symlink/reparse point | Root/expected-path validation stops fail-closed; skipped descendant directories become recovery warnings. | Root access failures are errors; descendant unreadable directories are warnings and skipped. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0013](docs/dev/adr/0013-filesystem-boundary-and-path-identity.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
+| External root or expected path is inaccessible, outside root, or crosses a symlink/reparse point | An unavailable root stops Open. An unchecked expected path prevents automatic opening and writes. A bound note can still search and inspect other verified locations. | Root access failures are errors; descendant unreadable directories are warnings and skipped. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0013](docs/dev/adr/0013-filesystem-boundary-and-path-identity.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
 | External root ignore pattern matches a folder | Ignored folders are invisible to recovery scans unless the expected folder itself is ignored, in which case expected-folder actions are disabled. | Ignored folders are not traversed; linked ignored folders are ignored/unchecked rather than healthy or missing. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0013](docs/dev/adr/0013-filesystem-boundary-and-path-identity.md), [ADR-0026](docs/dev/adr/0026-safe-partial-exact-adoption-with-external-root-ignore-patterns.md) |
 | Ignore settings contain `!`, Windows drive paths, or UNC paths | Invalid settings block the scan-dependent command with a clear error. | Invalid settings are global blockers because scan evidence would be ambiguous. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0026](docs/dev/adr/0026-safe-partial-exact-adoption-with-external-root-ignore-patterns.md) |
 | Folder or marker arrives during setup execution | Execution-time inspection treats the plan as stale and does not overwrite the new evidence. | Later reports show the resulting evidence. | [ADR-0031](docs/dev/adr/0031-pragmatic-active-note-setup.md) |

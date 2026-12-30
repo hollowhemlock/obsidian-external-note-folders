@@ -2,7 +2,10 @@ import type { ExnfFrontmatterValue } from './frontmatter.ts';
 import type { SetupTargetInspection } from './setupPlan.ts';
 
 import { pathsOverlap } from './groupAdoption.ts';
-import { logicalNoteIdentity } from './identifiedNoteTargets.ts';
+import {
+  logicalNoteIdentity,
+  tryExternalIdentity
+} from './identifiedNoteTargets.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity as identity
@@ -121,16 +124,12 @@ export function markerOwnershipErrors(
     if (note.identity.kind === 'valid' && note.identity.uuid === context.uuid) {
       errors.push(`UUID is already owned by ${note.notePath}.`);
     }
-    let target: string;
-    try {
-      target = deriveExternalFolderPath(note.notePath, context.externalRootPath);
-    } catch {
-      continue;
-    }
+    const target = tryExternalIdentity(note.notePath, context.externalRootPath);
     if (
-      identity(target) === identity(expected)
+      target === identity(expected)
       || (note.identity.kind !== 'missing' && (
-        pathsOverlap(target, expected) || pathsOverlap(target, context.targetPath) || pathsOverlap(logical, logicalNoteIdentity(note.notePath))
+        pathsOverlap(logical, logicalNoteIdentity(note.notePath))
+        || (target !== null && (pathsOverlap(target, expected) || pathsOverlap(target, context.targetPath)))
       ))
     ) {
       errors.push(`Another note reserves this target: ${note.notePath}.`);

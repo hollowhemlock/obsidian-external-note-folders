@@ -9,9 +9,14 @@ import {
 } from './displayPath.ts';
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
 import {
+  buildExistingIdentifiedNoteTargets,
+  logicalNoteIdentity
+} from './identifiedNoteTargets.ts';
+import {
   describeNotePathConflict,
   indexNotePathsByTarget
 } from './notePathConflict.ts';
+import { PathBranches } from './pathBranches.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -39,7 +44,10 @@ export type ReconcileConflictReason =
   | 'ancestor-bound-folder'
   | 'competing-note-path'
   | 'descendant-bound-folder'
+  | 'known-marker-conflict'
   | 'note-ownership-changed'
+  | 'overlapping-source'
+  | 'reserved-target'
   | 'source-missing'
   | 'source-outside-root'
   | 'target-bound-to-different-uuid'
@@ -113,6 +121,18 @@ interface PlannerContext {
   rootIdentity: string;
 }
 
+/** Keep the displayed counts, copied report and executable moves in agreement. */
+export function blockReconcileLocations(plan: ReconcilePlan, blockers: ReadonlyMap<string, string>): ReconcilePlan {
+  if (!blockers.size) {
+    return plan;
+  }
+  const rows = plan.rows.map((row) => {
+    const message = blockers.get(row.uuid);
+    return row.kind === 'move' && message ? skipMove(row, 'known-marker-conflict', message) : row;
+  });
+  return summarizeReconcileRows(plan.externalRootPath, plan.mutationSequence, rows, plan.errors, plan.warnings);
+}
+
 export function buildReconcilePlan(input: {
   externalScan: ExternalScanResult;
   mutationSequence: number;
@@ -144,22 +164,7 @@ export function buildReconcilePlan(input: {
   }
 
   const sortedRows = sortRows(checkReconcileNotePaths(rows, input.notePaths, input.externalScan.rootPath, input.vaultScan));
-  const summaryText = buildSummaryText(errors, warnings, sortedRows);
-  return {
-    errors,
-    externalRootPath: input.externalScan.rootPath,
-    hasGlobalErrors: errors.length > 0,
-    markdownReport: buildMarkdownReport({
-      errors,
-      rows: sortedRows,
-      summaryText,
-      warnings
-    }),
-    mutationSequence: input.mutationSequence,
-    rows: sortedRows,
-    summaryText,
-    warnings
-  };
+  return summarizeReconcileRows(input.externalScan.rootPath, input.mutationSequence, sortedRows, errors, warnings);
 }
 
 /** Caller must establish complete evidence and unique ownership for this binding. */
@@ -192,6 +197,19 @@ export function checkReconcileNotePaths(
   const eligible = new Set(notePaths);
   const candidates = new Set([...eligible, ...vaultScan.bindings.values()]);
   const pathsByTarget = indexNotePathsByTarget(candidates, root);
+  const reservations = new PathBranches();
+  for (const target of buildExistingIdentifiedNoteTargets(vaultScan, root)) {
+    reservations.add(target.logicalIdentity, target.message);
+    if (target.identity !== null) {
+      reservations.add(target.identity, target.message);
+    }
+  }
+  const sources = new PathBranches();
+  for (const row of rows) {
+    if ('currentExternalFolder' in row && row.currentExternalFolder && (row.kind !== 'orphan' || vaultScan.bindings.has(row.uuid))) {
+      sources.add(row.currentExternalFolder, row.uuid);
+    }
+  }
   return rows.map((row) => {
     if (row.kind !== 'move') {
       return row;
@@ -201,26 +219,24 @@ export function checkReconcileNotePaths(
       !eligible.has(row.notePath) || !owners.includes(row.notePath) || vaultScan.bindings.get(row.uuid) !== row.notePath
       || vaultScan.duplicatePaths.has(row.uuid)
     ) {
-      return buildConflict({
-        currentExternalFolder: row.currentExternalFolder,
-        message: 'The original note no longer uniquely owns this UUID at the approved path. Run reconcile again.',
-        notePath: row.notePath,
-        reason: 'note-ownership-changed',
-        targetExternalFolder: row.targetExternalFolder,
-        uuid: row.uuid
-      });
+      return skipMove(row, 'note-ownership-changed', 'The original note no longer uniquely owns this UUID at the approved path. Run reconcile again.');
     }
     const conflict = describeNotePathConflict(row.targetPath, owners);
-    return conflict
-      ? buildConflict({
-        currentExternalFolder: row.currentExternalFolder,
-        message: conflict.message,
-        notePath: row.notePath,
-        reason: 'competing-note-path',
-        targetExternalFolder: row.targetExternalFolder,
-        uuid: row.uuid
-      })
-      : row;
+    if (conflict) {
+      return skipMove(row, 'competing-note-path', conflict.message);
+    }
+    for (const uuid of sources.overlapping(row.currentExternalFolder)) {
+      if (uuid !== row.uuid) {
+        return skipMove(row, 'overlapping-source', `Moving this folder would affect another binding with UUID ${uuid}.`);
+      }
+    }
+    for (const key of [row.targetPath, logicalNoteIdentity(row.notePath)]) {
+      const [, other] = reservations.overlapping(key);
+      if (other) {
+        return skipMove(row, 'reserved-target', `Another note reserves this branch: ${other}.`);
+      }
+    }
+    return row;
   });
 }
 
@@ -288,13 +304,25 @@ function buildVaultRow(input: {
   notePath: string;
   uuid: string;
 }): ReconcilePlanRow {
-  const targetPath = deriveExternalFolderPath(input.notePath, input.context.externalScan.rootPath);
-  const targetExternalFolder = toExternalRelativeDisplayPath(input.context.externalScan.rootPath, targetPath);
   const sourcePath = input.context.externalScan.bindings.get(input.uuid);
   const currentExternalFolder = sourcePath
     ? toExternalRelativeDisplayPath(input.context.externalScan.rootPath, sourcePath)
     : null;
 
+  let targetPath: string;
+  try {
+    targetPath = deriveExternalFolderPath(input.notePath, input.context.externalScan.rootPath);
+  } catch (error: unknown) {
+    return buildConflict({
+      currentExternalFolder,
+      message: `Cannot derive a local folder for ${input.notePath}: ${String(error)}`,
+      notePath: input.notePath,
+      reason: 'target-outside-root',
+      targetExternalFolder: '-',
+      uuid: input.uuid
+    });
+  }
+  const targetExternalFolder = toExternalRelativeDisplayPath(input.context.externalScan.rootPath, targetPath);
   if (input.context.ignoreMatcher.ignoresAbsoluteDirectoryPath(targetPath)) {
     return buildConflict({
       currentExternalFolder,
@@ -516,6 +544,17 @@ function isWithinRoot(rootPath: string, candidatePath: string): boolean {
   return normalizedCandidatePath.startsWith(`${normalizedRootPath}/`);
 }
 
+function skipMove(row: ReconcileMoveRow, reason: ReconcileConflictReason, message: string): ReconcileConflictRow {
+  return buildConflict({
+    currentExternalFolder: row.currentExternalFolder,
+    message,
+    notePath: row.notePath,
+    reason,
+    targetExternalFolder: row.targetExternalFolder,
+    uuid: row.uuid
+  });
+}
+
 function sortEntries<T>(map: Map<string, T>): [string, T][] {
   return [...map.entries()].sort(([leftKey], [rightKey]) => leftKey.localeCompare(rightKey));
 }
@@ -528,4 +567,29 @@ function sortRows(rows: ReconcilePlanRow[]): ReconcilePlanRow[] {
     const rightTarget = 'targetExternalFolder' in right ? right.targetExternalFolder : '';
     return `${left.kind}\0${leftNotePath}\0${leftTarget}\0${left.uuid}`.localeCompare(`${right.kind}\0${rightNotePath}\0${rightTarget}\0${right.uuid}`);
   });
+}
+
+function summarizeReconcileRows(
+  externalRootPath: string,
+  mutationSequence: number,
+  sortedRows: ReconcilePlanRow[],
+  errors: string[],
+  warnings: string[]
+): ReconcilePlan {
+  const summaryText = buildSummaryText(errors, warnings, sortedRows);
+  return {
+    errors,
+    externalRootPath,
+    hasGlobalErrors: errors.length > 0,
+    markdownReport: buildMarkdownReport({
+      errors,
+      rows: sortedRows,
+      summaryText,
+      warnings
+    }),
+    mutationSequence,
+    rows: sortedRows,
+    summaryText,
+    warnings
+  };
 }

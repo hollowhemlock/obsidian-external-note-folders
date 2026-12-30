@@ -50,12 +50,13 @@ import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
 import { GroupAdoptionController } from './GroupAdoptionController.ts';
 import { checkSetupAdoption } from './setupAdoption.ts';
 
+const moveMessage = vi.hoisted(() => vi.fn());
 const confirmMove = vi.hoisted(() => ({ disabled: false, onclick: undefined as (() => void) | undefined }));
 vi.mock('obsidian', async (importOriginal) => ({
   ...await importOriginal<typeof import('obsidian')>(),
   Modal: class {
     public contentEl = {
-      createEl: (_tag: string, options?: { text: string }): unknown => options?.text === 'Confirm move' ? confirmMove : { setText: vi.fn() },
+      createEl: (_tag: string, options?: { text: string }): unknown => options?.text === 'Confirm move' ? confirmMove : { setText: moveMessage },
       querySelectorAll: (): never[] => []
     };
 
@@ -450,11 +451,39 @@ describe('folder adoption controller recovery', () => {
     expect(f.observed).toHaveBeenCalledTimes(2);
   });
 
+  it('checks a remembered copy at preview and confirmation of a selected external move', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    await f.addNote('Old.md', `---\nexnf: ${uuid}\n---\n`);
+    const source = path.join(f.folder, `${uuid}.exnf`);
+    await writeFile(source, 'Original');
+    const backup = path.join(path.dirname(f.folder), 'Backup');
+    const invalid = path.join(backup, `${uuid}.exnf`);
+    await mkdir(invalid, { recursive: true });
+    f.assertNoKnownConflict.mockImplementation(async (root, target, id) => {
+      if (id === uuid) {
+        await findKnownMarkerConflicts(root, target, id, [backup]);
+      }
+    });
+    await expect(f.controller.repair(f.folder, 'external')).rejects.toThrow('Known marker cannot be checked');
+    await rm(invalid, { recursive: true });
+    await f.controller.repair(f.folder, 'external');
+    await mkdir(invalid);
+    confirmMove.disabled = false;
+    confirmMove.onclick?.();
+    await vi.waitFor(() => {
+      expect(moveMessage).toHaveBeenLastCalledWith(expect.stringContaining('Known marker cannot be checked'));
+    });
+    expect(await readFile(source, 'utf8')).toBe('Original');
+    expect(f.refresh).not.toHaveBeenCalled();
+  });
+
   it('refreshes status once, after the confirmed external move releases the scan and mutation slots', async () => {
     const f = await fixture();
     const uuid = '11111111-1111-4111-8111-111111111111';
     await f.addNote('Old.md', `---\nexnf: ${uuid}\n---\n`);
     await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    confirmMove.disabled = false;
     await f.controller.repair(f.folder, 'external');
     expect(f.refresh).not.toHaveBeenCalled();
     confirmMove.onclick?.();

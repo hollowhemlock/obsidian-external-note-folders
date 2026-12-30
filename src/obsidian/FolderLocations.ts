@@ -9,6 +9,7 @@ import path from 'node:path';
 import type { ExternalScanResult } from '../core/verify.ts';
 
 import { pathsOverlap } from '../core/groupAdoption.ts';
+import { PathBranches } from '../core/pathBranches.ts';
 import { normalizePathForIdentity as identity } from '../core/pathPolicy.ts';
 import { isCanonicalUuid } from '../core/uuid.ts';
 
@@ -36,6 +37,18 @@ export class FolderLocations {
         this.save(root);
       }
     }
+  }
+
+  /** Reconcile checks many moves against the same device snapshot. */
+  public indexedForWrites(root: string): (uuid: string, targetPath: string) => string[] {
+    const folders = new PathBranches();
+    for (const paths of this.entries(root).values()) {
+      for (const relative of paths) {
+        const absolute = path.resolve(root, relative);
+        folders.add(absolute, absolute);
+      }
+    }
+    return (uuid, targetPath) => [...new Set([...this.known(root, uuid), ...folders.overlapping(targetPath)])];
   }
 
   public known(root: string, uuid: string): string[] {

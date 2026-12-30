@@ -456,7 +456,7 @@ function* buildAdoptionRowsSteps(
     .filter((markerIdentity) => markerIdentity.kind === 'valid')
     .map((markerIdentity) => markerIdentity.identity);
   const existingBindingIdentities = new Set([
-    ...context.identifiedNoteTargets.map((target) => target.identity),
+    ...context.identifiedNoteTargets.flatMap((target) => target.identified && target.identity !== null ? [target.identity] : []),
     ...validMarkerIdentities
   ]);
   const prunedFolderIndex = buildRelevantFolderIndex(

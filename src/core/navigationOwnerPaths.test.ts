@@ -1,3 +1,4 @@
+import path from 'node:path';
 import {
   describe,
   expect,
@@ -5,6 +6,7 @@ import {
 } from 'vitest';
 
 import { navigationOwnerPaths } from './navigationOwnerPaths.ts';
+import { deriveExternalFolderPath } from './pathPolicy.ts';
 
 describe('navigation owner candidates', () => {
   it.each(['../Alpha.md', '/Alpha.md', 'Alpha/../Beta.md', 'Alpha\\..\\Beta.md', 'image.png'])('rejects unsafe or non-note paths like %s', (notePath) => {
@@ -30,5 +32,14 @@ describe('navigation owner candidates', () => {
       direct: ['Alpha/Alpha/Alpha.md'],
       enclosing: ['Alpha.md', 'Alpha/Alpha.md']
     });
+  });
+
+  it('finds a competing shortened destination even when the vault names differ', () => {
+    const root = path.resolve('ExternalRoot');
+    const long = `${'A'.repeat(238)}.md`;
+    const alias = `${path.basename(deriveExternalFolderPath(long, root))}.md`;
+    expect(alias).not.toBe(long);
+    expect(navigationOwnerPaths(long, [alias], root).direct).toContain(alias);
+    expect(navigationOwnerPaths(alias, [long], root).direct).toContain(long);
   });
 });

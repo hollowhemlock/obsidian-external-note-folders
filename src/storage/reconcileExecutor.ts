@@ -16,6 +16,7 @@ import type {
   ReconcilePlan
 } from '../core/reconcilePlan.ts';
 
+import { buildExternalRootIgnoreMatcher } from '../core/externalRootIgnore.ts';
 import {
   classifyExnfMarkerFileName,
   findLegacyMarkerConflict,
@@ -24,6 +25,8 @@ import {
   parseUuidNamedExnfMarkerFile
 } from '../core/marker.ts';
 import { assertPathIsWithinRoot } from '../core/pathPolicy.ts';
+import { blockReconcileLocations } from '../core/reconcilePlan.ts';
+import { findKnownMarkerConflicts } from './markerRepairInspection.ts';
 
 const JSON_INDENT = 2;
 
@@ -54,7 +57,62 @@ export interface ReconcileJournalEntry {
   uuid: string;
 }
 
+/** Recheck only remembered copies and overlaps. An unreadable hint blocks only the affected move. */
+export async function checkReconcileLocations(
+  plan: ReconcilePlan,
+  locations: {
+    indexedForWrites: (root: string) => (uuid: string, path: string) => string[];
+    known: (root: string, uuid: string) => string[];
+  },
+  ignorePatterns: readonly string[],
+  currentOwners: Iterable<string>
+): Promise<ReconcilePlan> {
+  if (!plan.rows.some((row) => row.kind === 'move')) {
+    return plan;
+  }
+  const root = plan.externalRootPath;
+  const known = locations.indexedForWrites(root);
+  const reserved = reservedUuids(plan, currentOwners);
+  const shared = new Set<string>();
+  const seen = new Set<string>();
+  for (const uuid of reserved) {
+    for (const folder of locations.known(root, uuid)) {
+      if (seen.has(folder)) {
+        shared.add(folder);
+      }
+      seen.add(folder);
+    }
+  }
+  const matcher = buildExternalRootIgnoreMatcher(root, ignorePatterns);
+  const blockers = new Map<string, string>();
+  for (const row of plan.rows) {
+    if (row.kind !== 'move') {
+      continue;
+    }
+    const { sourcePath, targetPath, uuid } = row;
+    if (matcher.errors.length || matcher.ignoresAbsoluteDirectoryPath(sourcePath) || matcher.ignoresAbsoluteDirectoryPath(targetPath)) {
+      blockers.set(uuid, 'External exclusions are invalid or now exclude the source or destination. Run reconcile again.');
+      continue;
+    }
+    try {
+      if (shared.has(sourcePath)) {
+        await assertNoSymlinkInMovePath(root, sourcePath);
+        await assertMarkerMatches(sourcePath, uuid, reserved);
+      }
+      const conflicts = await findKnownMarkerConflicts(root, sourcePath, uuid, known(uuid, sourcePath));
+      conflicts.push(...await findKnownMarkerConflicts(root, targetPath, uuid, known('', targetPath)));
+      if (conflicts.length) {
+        blockers.set(uuid, `Known marker locations conflict with this move: ${conflicts.join(', ')}.`);
+      }
+    } catch (error: unknown) {
+      blockers.set(uuid, `Could not verify a known marker location: ${String(error)}`);
+    }
+  }
+  return blockReconcileLocations(plan, blockers);
+}
+
 export async function executeReconcilePlan(input: {
+  currentOwners?: Iterable<string>;
   journalRootPath: string;
   plan: ReconcilePlan;
 }): Promise<ReconcileExecutionResult> {
@@ -73,6 +131,7 @@ export async function executeReconcilePlan(input: {
   await mkdir(input.journalRootPath, { recursive: true });
   await writeJournal(journalPath, journal);
 
+  const reserved = reservedUuids(input.plan, input.currentOwners);
   let succeeded = true;
   for (const row of input.plan.rows) {
     if (row.kind !== 'move') {
@@ -92,7 +151,7 @@ export async function executeReconcilePlan(input: {
       uuid: row.uuid
     });
     await writeJournal(journalPath, journal);
-    const entry = await executeMove(input.plan.externalRootPath, row);
+    const entry = await executeMove(input.plan.externalRootPath, row, reserved);
     journal.entries[index] = entry;
     await writeJournal(journalPath, journal);
     if (entry.outcome === 'failure') {
@@ -111,7 +170,7 @@ export async function executeReconcilePlan(input: {
   };
 }
 
-async function assertMarkerMatches(folderPath: string, uuid: string): Promise<void> {
+async function assertMarkerMatches(folderPath: string, uuid: string, reserved: ReadonlySet<string>): Promise<void> {
   const entries = await readdir(folderPath, { withFileTypes: true });
   const parsedMarkers: ParsedExnfMarkerFile[] = [];
   const otherUuids = new Set<string>();
@@ -153,6 +212,11 @@ async function assertMarkerMatches(folderPath: string, uuid: string): Promise<vo
     throw new Error(`Marker conflict at ${folderPath}: ${formatLegacyMarkerConflictMessage(legacyConflict)}`);
   }
 
+  for (const other of otherUuids) {
+    if (reserved.has(other)) {
+      throw new Error(`Moving this source would also move the binding for UUID ${other}.`);
+    }
+  }
   if (foundMatchingMarker) {
     return;
   }
@@ -226,7 +290,7 @@ async function assertTargetMissing(targetPath: string): Promise<void> {
   throw new Error(`Target path already exists: ${targetPath}`);
 }
 
-async function executeMove(externalRootPath: string, row: ReconcileMoveRow): Promise<ReconcileJournalEntry> {
+async function executeMove(externalRootPath: string, row: ReconcileMoveRow, reserved: ReadonlySet<string>): Promise<ReconcileJournalEntry> {
   const entry: ReconcileJournalEntry = {
     completedAt: null,
     message: null,
@@ -243,13 +307,13 @@ async function executeMove(externalRootPath: string, row: ReconcileMoveRow): Pro
     assertPathIsWithinRoot(externalRootPath, row.targetPath);
     await assertNoSymlinkInMovePath(externalRootPath, row.sourcePath);
     await assertNoSymlinkInMovePath(externalRootPath, row.targetPath);
-    await assertMarkerMatches(row.sourcePath, row.uuid);
+    await assertMarkerMatches(row.sourcePath, row.uuid, reserved);
     await assertNoDescendantMarker(row.targetPath);
     await assertTargetMissing(row.targetPath);
     await assertNoAncestorMarker(externalRootPath, row.targetPath);
     await mkdir(path.dirname(row.targetPath), { recursive: true });
     await rename(row.sourcePath, row.targetPath);
-    await assertMarkerMatches(row.targetPath, row.uuid);
+    await assertMarkerMatches(row.targetPath, row.uuid, reserved);
     entry.outcome = 'success';
   } catch (error: unknown) {
     entry.message = error instanceof Error ? error.message : 'Unknown reconcile move failure.';
@@ -296,6 +360,17 @@ function isMissingFileError(error: unknown): boolean {
     && 'code' in error
     && error.code === 'ENOENT'
   );
+}
+
+/** Protect both approved bindings and notes synced since the preview. */
+function reservedUuids(plan: ReconcilePlan, currentOwners?: Iterable<string>): Set<string> {
+  const reserved = new Set(currentOwners);
+  for (const row of plan.rows) {
+    if (row.kind !== 'orphan') {
+      reserved.add(row.uuid);
+    }
+  }
+  return reserved;
 }
 
 async function tryLstat(targetPath: string): Promise<Awaited<ReturnType<typeof lstat>> | null> {

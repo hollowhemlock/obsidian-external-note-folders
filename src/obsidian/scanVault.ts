@@ -8,15 +8,36 @@ import { buildTemplateExclusionMatcher } from '../core/templateExclusions.ts';
 import { readMarkerRepairNote } from './markerRepairVault.ts';
 
 /** Read the eligible paths selected by the command. Cache misses cannot establish absence for a write. */
-export async function readVaultBindings(app: App, paths: readonly string[], signal?: AbortSignal): Promise<VaultScanResult> {
+export async function readVaultBindings(
+  app: App,
+  paths: readonly string[],
+  signal?: AbortSignal,
+  mode: 'adoption' | 'strict' = 'strict'
+): Promise<VaultScanResult> {
   const bindings = new Map<string, string>();
   const duplicatePaths = new Map<string, string[]>();
   const invalidFrontmatter: VaultScanResult['invalidFrontmatter'] = [];
   const batchSize = 8;
   for (let offset = 0; offset < paths.length; offset += batchSize) {
     signal?.throwIfAborted();
-    const notes = await Promise.all(paths.slice(offset, offset + batchSize).map(async (notePath) => readMarkerRepairNote(app, notePath)));
-    for (const { identity, notePath } of notes) {
+    const notes = await Promise.all(
+      paths.slice(offset, offset + batchSize).map(async (notePath) => {
+        try {
+          return await readMarkerRepairNote(app, notePath);
+        } catch (error: unknown) {
+          if (mode !== 'adoption' || (error instanceof Error && error.name === 'AbortError')) {
+            throw error;
+          }
+          return { message: `Could not verify identity: ${String(error)}`, notePath };
+        }
+      })
+    );
+    for (const note of notes) {
+      if ('message' in note) {
+        invalidFrontmatter.push({ location: note.notePath, message: note.message });
+        continue;
+      }
+      const { identity, notePath } = note;
       if (identity.kind === 'valid') {
         registerUuidBinding(bindings, duplicatePaths, identity.uuid, notePath);
       } else if (identity.kind === 'invalid') {

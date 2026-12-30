@@ -18,16 +18,17 @@ export async function findMarkerOwners(app: App, uuid: string, templatePatterns:
   return notes.filter((note) => note.identity.kind === 'valid' && note.identity.uuid === uuid).map((note) => note.notePath);
 }
 
-export async function resolveNavigation(app: App, notePath: string, templatePatterns: readonly string[] = []): Promise<NavigationOwner[]> {
+export async function resolveNavigation(app: App, notePath: string, templatePatterns: readonly string[] = [], root = ''): Promise<NavigationOwner[]> {
   const templates = buildTemplateExclusionMatcher(templatePatterns);
   if (templates.ignoresRelativeFilePath(notePath)) {
     throw new Error(`Note is excluded from external-folder bindings by template exclusion patterns: ${notePath}`);
   }
-  const { direct, enclosing } = navigationOwnerPaths(notePath);
+  const paths = app.vault.getMarkdownFiles().map((file) => file.path);
+  const { direct, enclosing } = navigationOwnerPaths(notePath, paths, root);
   for (const candidates of [direct, enclosing]) {
     const owners: NavigationOwner[] = [];
     for (const candidate of candidates) {
-      if (candidate !== notePath && (templates.ignoresRelativeFilePath(candidate) || !app.vault.getAbstractFileByPath(candidate))) {
+      if (candidate !== notePath && (templates.ignoresRelativeFilePath(candidate) || app.vault.getAbstractFileByPath(candidate)?.path !== candidate)) {
         continue;
       }
       const { identity } = await readMarkerRepairNote(app, candidate);

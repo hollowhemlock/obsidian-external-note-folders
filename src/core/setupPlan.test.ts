@@ -22,6 +22,29 @@ const UUID = '123e4567-e89b-42d3-a456-426614174000';
 const EXTERNAL_ROOT = path.resolve('External');
 
 describe('external folder setup planning', () => {
+  it('reserves a synced child that cannot be mirrored on this device', () => {
+    const externalRootPath = path.resolve('/Backups', 'x'.repeat(100));
+    const child = `Alpha/${'123456789012/'.repeat(12)}Research.md`;
+    expect(() => deriveExternalFolderPath(child, externalRootPath)).toThrow('exceeds 240');
+    expect(overlappingNotePaths('Alpha.md', [child], externalRootPath)).toEqual([child]);
+    const target = inspection({ externalRootPath, targetKind: 'missing', targetPath: path.join(externalRootPath, 'Alpha') });
+    const plan = buildPlan(target, [child], vaultScan({ bindings: new Map([[UUID, child]]) }));
+    expect(plan.action).toBe('block');
+    expect(plan.errors.join(' ')).toContain(child);
+  });
+
+  it('blocks setup beneath an invalid owner without blocking independent notes', () => {
+    const vault = vaultScan({ invalidFrontmatter: [{ location: 'Alpha.md', message: 'Invalid UUID' }] });
+    for (const targetKind of ['missing', 'directory'] as const) {
+      const target = inspection({ targetKind, targetPath: path.join(EXTERNAL_ROOT, 'Alpha', 'Research') });
+      const plan = buildPlan(target, ['Alpha.md'], vault, 'Alpha/Research.md');
+      expect(plan.action).toBe('block');
+      expect(plan.errors.join(' ')).toContain('Alpha.md');
+    }
+    const other = inspection({ targetKind: 'missing', targetPath: path.join(EXTERNAL_ROOT, 'Other') });
+    expect(buildPlan(other, ['Alpha.md'], vault, 'Other.md').action).toBe('create-new');
+  });
+
   it('reserves the vault branch for Assign and Setup when shortening changes an ancestor component', () => {
     const externalRootPath = path.resolve('/Backups', 'x'.repeat(100));
     const name = 'a'.repeat(233 - externalRootPath.length);

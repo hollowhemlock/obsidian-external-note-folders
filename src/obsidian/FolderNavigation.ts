@@ -3,6 +3,10 @@ import type { App } from 'obsidian';
 // eslint-disable-next-line import-x/no-nodejs-modules -- Display the basename of a desktop folder.
 import path from 'node:path';
 
+import type {
+  ExpectedExternalFolderState,
+  InitialOpenExternalFolderAction
+} from '../core/openExternalFolderFlow.ts';
 import type { OpenExternalFolderRecoveryPlan as Recovery } from '../core/openExternalFolderRecovery.ts';
 import type { PluginSettings } from '../PluginSettings.ts';
 import type { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
@@ -17,6 +21,7 @@ import { chooseInitialOpenExternalFolderAction } from '../core/openExternalFolde
 import { buildOpenExternalFolderRecoveryPlan } from '../core/openExternalFolderRecovery.ts';
 import {
   deriveExternalFolderPath,
+  deriveExternalFolderRelativeSegments,
   normalizePathForIdentity as identity
 } from '../core/pathPolicy.ts';
 import {
@@ -111,25 +116,50 @@ export class FolderNavigation {
     }
   }
 
+  private async checkLocations(select: Selection): Promise<{ action: InitialOpenExternalFolderAction; matches: FolderCheck[] }> {
+    const { owner, root } = select;
+    const expected: ExpectedExternalFolderState = await inspectExpectedExternalFolder({ externalRootPath: root, ...owner, rejectNonFileMarkers: true })
+      .catch((error: unknown) => {
+        let folderPath: string;
+        try {
+          folderPath = deriveExternalFolderPath(owner.notePath, root);
+        } catch {
+          // Display only. This device cannot derive a supported target for this synced owner.
+          folderPath = path.join(root, ...deriveExternalFolderRelativeSegments(owner.notePath));
+        }
+        return { folderPath, kind: 'unchecked' as const, message: String(error) };
+      });
+    this.live();
+    if (expected.kind === 'mismatched-marker') {
+      this.remember(root, expected.folderPath, expected.markerUuid.split(', '));
+    }
+    const action = chooseInitialOpenExternalFolderAction({ expectedState: expected, identity: { kind: 'valid', uuid: owner.uuid } });
+    let check: MarkerCheck = action.kind === 'open-expected' ? action.additionalMarkerUuids : null;
+    if ('message' in expected) {
+      check = { unchecked: expected.kind === 'unchecked' ? expected.message : `${expected.markerPath} · ${expected.message}` };
+    }
+    return { action, matches: await this.matches(select, expected.folderPath, check) };
+  }
+
   private async compare(request: Request): Promise<void> {
     const rows: NavigationRow[] = [];
     const destinations = new Map<string, { folder: string; notes: string[]; select: Selection }>();
     for (const owner of request.owners) {
       const select = { ...request, owner };
       const actions = [this.host.ui.noteAction(owner.notePath)];
-      const expected = deriveExternalFolderPath(owner.notePath, request.root);
       let detail = 'No verified location on this device.';
       try {
-        const matches = await this.matches(select, expected);
+        const { matches } = await this.checkLocations(select);
         for (const match of matches) {
           const { folder } = match;
           if ('unchecked' in match) {
             rows.push({ actions: [], text: `${owner.notePath} · Unchecked: ${folder} · ${match.unchecked}` });
             continue;
           }
-          const item = destinations.get(identity(folder)) ?? { folder, notes: [], select };
+          const id = await navigationDirectoryId(folder);
+          const item = destinations.get(id) ?? { folder, notes: [], select };
           item.notes.push(owner.notePath);
-          destinations.set(identity(folder), item);
+          destinations.set(id, item);
         }
         if (matches.some((match) => !('unchecked' in match))) {
           detail = 'See the verified locations below.';
@@ -162,29 +192,14 @@ export class FolderNavigation {
     if (!ready) {
       await this.validate(select);
     }
-    const expected = await inspectExpectedExternalFolder({ externalRootPath: root, ...owner, rejectNonFileMarkers: true }).catch((error: unknown) => ({
-      folderPath: deriveExternalFolderPath(owner.notePath, root),
-      kind: 'unchecked' as const,
-      message: String(error)
-    }));
-    this.live();
-    if (expected.kind === 'unchecked') {
-      await this.present(select, await this.matches(select, expected.folderPath, { unchecked: expected.message }));
-      return;
-    }
-    if (expected.kind === 'mismatched-marker') {
-      this.remember(root, expected.folderPath, expected.markerUuid.split(', '));
-    }
-    const action = chooseInitialOpenExternalFolderAction({ expectedState: expected, identity: { kind: 'valid', uuid: owner.uuid } });
-    const extras = action.kind === 'open-expected' ? action.additionalMarkerUuids : null;
-    const markerCheck = 'message' in expected ? { unchecked: `${expected.markerPath} · ${expected.message}` } : extras;
-    const matches = await this.matches(select, expected.folderPath, markerCheck);
+    const { action, matches } = await this.checkLocations(select);
     ready?.();
     if (matches.some((match) => !('unchecked' in match)) || action.kind !== 'run-recovery') {
       await this.present(select, matches);
       return;
     }
-    const search = async (): Promise<void> => this.search(select, action.expectedState);
+    const expected = action.expectedState;
+    const search = async (): Promise<void> => this.search(select, expected);
     if (this.host.scans.reportBusy()) {
       return;
     }
@@ -199,7 +214,7 @@ export class FolderNavigation {
       }
       : undefined;
     this.review(select, `Search for the external folder for ${select.source}?`, () => {
-      this.host.ui.ask({ ...owner, expectedState: action.expectedState, externalRootPath: root, unchecked: uncheckedMessages(matches) }, search, repair);
+      this.host.ui.ask({ ...owner, expectedState: expected, externalRootPath: root, unchecked: uncheckedMessages(matches) }, search, repair);
     });
   }
 
@@ -219,10 +234,15 @@ export class FolderNavigation {
       return;
     }
     // The exact child check is informational. Never hold up the file manager for it.
-    const child = deriveExternalFolderPath(source, root);
-    const competing = identity(child) !== identity(match.folder) && await navigationFolderExists(root, child).catch(() => false);
+    let competing: string | undefined;
+    try {
+      const child = deriveExternalFolderPath(source, root);
+      if (identity(child) !== identity(match.folder) && await navigationFolderExists(root, child)) {
+        competing = child;
+      }
+    } catch { /* An unavailable child path cannot invalidate the verified launch or suppress marker warnings. */ }
     if (competing || warning || this.host.settings().showInheritedNotices !== false) {
-      const why = competing ? ` because ${owner.notePath} owns the binding. ${child} also exists.` : ` via ${owner.notePath}.`;
+      const why = competing ? ` because ${owner.notePath} owns the binding. ${competing} also exists.` : ` via ${owner.notePath}.`;
       this.host.ui.notify(`Opened ${match.folder}${why}${warning}`);
     }
   }
@@ -325,7 +345,7 @@ export class FolderNavigation {
         label: `Open ${path.basename(match.folder)}`,
         run: async (): Promise<void> => {
           await this.validate(select);
-          const current = await this.matches(select, deriveExternalFolderPath(select.owner.notePath, select.root));
+          const { matches: current } = await this.checkLocations(select);
           if (current.length !== 1 || current[0]?.folder !== match.folder || 'unchecked' in current[0]) {
             throw new Error('The matching locations changed. Run Open again.');
           }
@@ -345,8 +365,12 @@ export class FolderNavigation {
   private async request(source: string): Promise<Request> {
     const settings = this.host.settings();
     const exclusions = JSON.stringify([settings.externalRootIgnorePatterns, settings.templateExcludePatterns ?? []]);
-    const owners = await resolveNavigation(this.app, source, settings.templateExcludePatterns);
-    const root = await resolveExternalRootPath(settings.externalRootPath);
+    const configured = settings.externalRootPath;
+    let owners = await resolveNavigation(this.app, source, settings.templateExcludePatterns, configured);
+    const root = await resolveExternalRootPath(configured);
+    if (root !== configured) {
+      owners = await resolveNavigation(this.app, source, settings.templateExcludePatterns, root);
+    }
     this.live();
     return { exclusions, owners, root, source };
   }
@@ -384,7 +408,7 @@ export class FolderNavigation {
       throw new Error('Search root changed. Run Open again.');
     }
     this.host.locations.observed(scan);
-    const matches = await this.matches(select, expectedState.folderPath);
+    const { matches } = await this.checkLocations(select);
     const plan = buildOpenExternalFolderRecoveryPlan({
       ...owner,
       expectedState,

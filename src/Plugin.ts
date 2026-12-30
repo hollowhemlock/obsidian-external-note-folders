@@ -143,7 +143,10 @@ import {
   assertNoPendingGroupAdoption,
   assertNoPendingSetup
 } from './storage/pendingReservations.ts';
-import { executeReconcilePlan } from './storage/reconcileExecutor.ts';
+import {
+  checkReconcileLocations,
+  executeReconcilePlan
+} from './storage/reconcileExecutor.ts';
 import { scanExternalRoot } from './storage/scanExternalRoot.ts';
 import {
   executeSetupPlan,
@@ -507,7 +510,7 @@ export class Plugin extends ObsidianPlugin {
   }
 
   private async buildExactPathAdoptionAnalysis(control?: ExternalScanControl): Promise<ExactPathAdoptionAnalysis> {
-    const { externalScan, vaultScan } = await this.collectScanContext('Checking exact-path adoption', control, true);
+    const { externalScan, vaultScan } = await this.collectScanContext('Checking exact-path adoption', control, 'adoption');
     const notePaths = this.getMarkdownNotePaths();
     const exactCandidateIdentities = buildExactPathCandidateIdentities({
       externalScan,
@@ -669,10 +672,10 @@ export class Plugin extends ObsidianPlugin {
     });
   }
 
-  private async collectScanContext(label: string, control?: ExternalScanControl, fresh = false): Promise<ScanContext> {
+  private async collectScanContext(label: string, control?: ExternalScanControl, fresh?: 'adoption' | 'strict'): Promise<ScanContext> {
     const externalScan = await this.scanRoot(this.settings.externalRootPath, label, control);
     const vaultScan = fresh
-      ? await readVaultBindings(this.app, this.getMarkdownNotePaths(), control?.signal)
+      ? await readVaultBindings(this.app, this.getMarkdownNotePaths(), control?.signal, fresh)
       : scanVault(this.app, this.settings.templateExcludePatterns);
     const verifyReport = buildVerifyReport(vaultScan, externalScan);
     this.logScanWarnings(verifyReport.warnings);
@@ -1445,13 +1448,18 @@ export class Plugin extends ObsidianPlugin {
       'Reconcile dry-run started',
       'Scanning the vault and external root to build the reconcile dry-run plan.',
       async () => {
-        const { externalScan, vaultScan } = await this.collectScanContext('Checking reconciliation', undefined, true);
-        return buildReconcilePlan({
-          externalScan,
-          mutationSequence: this.mutationSequence,
-          notePaths: this.getMarkdownNotePaths(),
-          vaultScan
-        });
+        const { externalScan, vaultScan } = await this.collectScanContext('Checking reconciliation', undefined, 'strict');
+        return checkReconcileLocations(
+          buildReconcilePlan({
+            externalScan,
+            mutationSequence: this.mutationSequence,
+            notePaths: this.getMarkdownNotePaths(),
+            vaultScan
+          }),
+          this.locations,
+          this.settings.externalRootIgnorePatterns,
+          vaultScan.bindings.keys()
+        );
       }
     );
 
@@ -1504,7 +1512,13 @@ export class Plugin extends ObsidianPlugin {
         new Notice('External root changed. Run reconcile again.');
         return false;
       }
-      const rows = checkReconcileNotePaths(plan.rows, this.getMarkdownNotePaths(), plan.externalRootPath, fresh);
+      const checked = checkReconcileNotePaths(plan.rows, this.getMarkdownNotePaths(), plan.externalRootPath, fresh);
+      const { rows } = await checkReconcileLocations(
+        { ...plan, rows: checked },
+        this.locations,
+        this.settings.externalRootIgnorePatterns,
+        fresh.bindings.keys()
+      );
       for (const [index, row] of rows.entries()) {
         if (row.kind === 'conflict' && plan.rows[index]?.kind === 'move') {
           new Notice(`Skipped move for ${row.notePath}. ${row.message}`);
@@ -1518,10 +1532,16 @@ export class Plugin extends ObsidianPlugin {
         'Moving external folders according to the reconcile plan and writing a journal.',
         () =>
           executeReconcilePlan({
+            currentOwners: fresh.bindings.keys(),
             journalRootPath: this.getJournalRootPath(),
             plan: { ...plan, rows }
           })
       );
+      for (const entry of result.journal.entries) {
+        if (entry.outcome === 'success') {
+          this.locations.checked(plan.externalRootPath, entry.uuid, entry.targetPath, true);
+        }
+      }
       if (result.succeeded) {
         new Notice(`Reconcile execution complete. Journal: ${result.journalPath}`);
         this.logInfo('reconcile execution complete', { result });
@@ -1627,8 +1647,12 @@ export class Plugin extends ObsidianPlugin {
     const plan = await this.buildSetupPlanForFile(activeFile);
     if (plan.action === 'open-existing') {
       if (plan.uuid) {
-        const expected = await inspectExpectedExternalFolder({ externalRootPath: this.settings.externalRootPath, notePath: activeFile.path, uuid: plan.uuid });
-        if (expected.kind === 'unmarked') {
+        const expected = await inspectExpectedExternalFolder({
+          externalRootPath: this.settings.externalRootPath,
+          notePath: activeFile.path,
+          uuid: plan.uuid
+        }).catch(() => undefined);
+        if (expected?.kind === 'unmarked') {
           await this.markerRepairs().preview(activeFile.path, expected.folderPath);
           return;
         }

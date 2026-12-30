@@ -145,6 +145,26 @@ describe('adoption resume evidence', () => {
 });
 
 describe('explicit folder group adoption', () => {
+  it('warns when a move breaks inheritance through a sanitized owner name', () => {
+    const input = fixture();
+    const note = { aliases: [], path: 'Old..md' };
+    addNote(input, note.path);
+    addNote(input, 'Old/Research.md');
+    expect(buildGroupAdoptionPlan({ ...input, move: true, note }).warnings.join(' ')).toContain('Old/Research.md');
+  });
+
+  it('retains logical descendants even when their paths cannot be mirrored', () => {
+    const input = fixture();
+    const child = `Projects/Example/${'123456789012/'.repeat(20)}Research.md`;
+    addNote(input, child);
+    expect(buildGroupAdoptionPlan(input).descendants).toEqual([child]);
+    input.snapshot.notes = [];
+    addNote(input, child, '223e4567-e89b-42d3-a456-426614174000');
+    expect(() => buildGroupAdoptionPlan(input)).toThrow(child);
+    addNote(input, 'Projects/Example.md');
+    expect(() => buildGroupAdoptionPlan({ ...input, note: { aliases: [], path: 'Projects/Example.md' } })).toThrow(child);
+  });
+
   it('blocks reservations in a shortened branch for both in-place binding and pre-rename assignment', () => {
     const input = fixture();
     const root = path.resolve('/Backups', 'x'.repeat(100));

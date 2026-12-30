@@ -35,6 +35,17 @@ describe('navigation owner resolution', () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['Alpha.md', RESEARCH])('compares normalized aliases from %s and reads only the relevant note files', async (start) => {
+    const { app, list, read } = fixture({ 'Alpha..md': bound(OTHER_UUID), 'Alpha.md': bound(UUID), 'Other.md': null, [RESEARCH]: 'notes' });
+    expect(await resolveNavigation(app, start)).toEqual([
+      { notePath: 'Alpha.md', uuid: UUID },
+      { notePath: 'Alpha..md', uuid: OTHER_UUID }
+    ]);
+    expect(read).not.toHaveBeenCalledWith('Other.md');
+    expect(list).not.toHaveBeenCalled();
+    expect(await resolveNavigation(app, start, ['/Alpha..md'])).toEqual([{ notePath: 'Alpha.md', uuid: UUID }]);
+  });
+
   it.each([RESEARCH, 'Alpha.md', 'Alpha/Alpha.md'])('keeps both competing owners visible from %s', async (start) => {
     const { app } = fixture({ 'Alpha.md': bound(UUID), 'Alpha/Alpha.md': bound(OTHER_UUID), [RESEARCH]: 'plain' });
     const owners = await resolveNavigation(app, start);
@@ -108,7 +119,8 @@ function fixture(notes: Record<string, null | string>): {
   const app = {
     vault: {
       adapter: { list, read },
-      getAbstractFileByPath: (file: string) => Object.hasOwn(notes, file) ? { path: file } : null
+      getAbstractFileByPath: (file: string) => Object.hasOwn(notes, file) ? { path: file } : null,
+      getMarkdownFiles: () => Object.keys(notes).map((path) => ({ path }))
     }
   } as unknown as App;
   return { app, list, read };

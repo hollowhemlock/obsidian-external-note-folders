@@ -47,6 +47,8 @@ export function describeRecoveryReason(state: RecoveryContext['expectedState']):
       return 'The expected folder contains a marker with a different identifier.';
     case 'missing':
       return 'The external folder was not found at its expected location on this device. It may have moved or be available on another device.';
+    case 'unchecked':
+      return 'The expected folder could not be checked. You can search for another copy and inspect its marker.';
     case 'unmarked':
       return 'The expected folder exists, but it has no .exnf marker identifying this note’s folder.';
     default:

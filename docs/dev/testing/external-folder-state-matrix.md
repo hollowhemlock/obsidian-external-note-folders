@@ -240,6 +240,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V3 + T0 + R0 | Recovery modal offers create expected |
 | V3 + T0 + R2 single off-path active UUID | Open verified folder when still on the starting note |
 | V3 + T0 + R3 duplicate active UUID | Require explicit inspection of each copy, including after restart |
+| Distinct note names derive the same destination | Compare all owners and their verified locations. |
+| Expected path occupied by a file or too long | Allow search and manual inspection of verified copies. Keep writes blocked. |
 | R3 + G7 | Show unchecked copies and allow explicit inspection of verified copies only. |
 | V7/V8 or T23/T24 during recovery | Block writes to the affected destination. Check the actual candidate path and fresh vault ownership. |
 | V3 + T2/T3 + R0 | Modal offers write marker/adopt expected |
@@ -307,7 +309,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V2 + duplicate derived target V11 | Blocked duplicate-note-target |
 | V2 + duplicate matching external directories via case/Unicode | Blocked duplicate-target-directory |
 | V3 | Existing valid identity summarized; not adoptable |
-| V4/V5/V6 | Invalid vault identity warning; not adoptable |
+| V4/V5/V6 or unreadable YAML | Reserve the branch and warn. Keep unrelated exact matches adoptable. |
+| Identified child exceeds the local path length limit | Still block a binding on the parent. Verify and drift retain other results. |
 | R10/R11 unrelated | Existing valid marker summarized; safe rows still adopt |
 | R6 unrelated malformed | Warning only; safe rows still adopt |
 | G7 unrelated skipped | Grouped warning only; safe rows still adopt |
@@ -329,6 +332,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V3 + T4 | `already-correct` |
 | V3 + T0 + R2 | `move` actual folder to expected |
 | V3 + V2 or another V3 with the same destination | Classify affected moves as `competing-note-path`, including at confirmation. Keep other approved moves usable. |
+| Another binding shares or overlaps a source | Protect both branches even if one row is already blocked. |
+| A remembered copy is excluded, unchecked or discovered after preview | Recheck it before moving. Skip only affected moves on conflict or uncertainty. |
 | V3 renamed or assigned a different UUID after preview | Skip the stale move. Never promote a previously blocked row without a fresh preview. |
 | V3 + T2/T3 + R2 | `conflict`: `target-unmarked-occupied` |
 | V3 + T8/T9/T10 + R2 | `conflict`: target already bound or malformed |

@@ -42,6 +42,7 @@ describe('recovery presentation', () => {
   it.each(
     [
       [{ folderPath: FOLDER, kind: 'missing' }, 'not found'],
+      [{ folderPath: FOLDER, kind: 'unchecked', message: 'Path occupied' }, 'could not be checked'],
       [{ folderPath: FOLDER, kind: 'unmarked' }, 'no .exnf marker'],
       [{ folderPath: FOLDER, kind: 'mismatched-marker', markerUuid: UUID }, 'different identifier'],
       [{ folderPath: FOLDER, kind: 'malformed-marker', markerPath: FOLDER, message: 'invalid' }, 'could not be interpreted'],

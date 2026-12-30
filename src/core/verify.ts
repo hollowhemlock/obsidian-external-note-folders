@@ -81,12 +81,19 @@ export function buildVerifyReport(
   vaultScan: VaultScanResult,
   externalScan: ExternalScanResult
 ): VerifyReport {
-  const issues = collectScanIssues(vaultScan, externalScan);
-  const errors = [
-    ...issues.errors,
-    ...formatDerivedPathCollisionErrors(vaultScan.bindings, externalScan)
-  ].sort();
-  const { warnings } = issues;
+  const { errors, warnings } = collectScanIssues(vaultScan, externalScan);
+  const expectedFolders = new Map<string, string>();
+  if (!externalScan.accessErrors.length) {
+    for (const notePath of vaultScan.bindings.values()) {
+      try {
+        expectedFolders.set(notePath, deriveExternalFolderPath(notePath, externalScan.rootPath));
+      } catch (error: unknown) {
+        errors.push(`Cannot derive an external folder for ${notePath}: ${String(error)}`);
+      }
+    }
+    errors.push(...formatDerivedPathCollisionErrors(expectedFolders, externalScan));
+    errors.sort();
+  }
 
   const classificationOmitted = externalScan.accessErrors.length > 0 || externalScan.ignoreErrors.length > 0;
   const ignoreMatcher = buildExternalRootIgnoreMatcher(externalScan.rootPath, externalScan.ignorePatterns);
@@ -100,7 +107,10 @@ export function buildVerifyReport(
   if (!classificationOmitted) {
     for (const [uuid, notePath] of sortEntries(vaultScan.bindings)) {
       const boundFolderPath = externalScan.bindings.get(uuid);
-      const expectedFolderPath = deriveExternalFolderPath(notePath, externalScan.rootPath);
+      const expectedFolderPath = expectedFolders.get(notePath);
+      if (!expectedFolderPath) {
+        continue;
+      }
       if (ignoreMatcher.ignoresAbsoluteDirectoryPath(expectedFolderPath)) {
         ignoredRows.push({
           actualExternalFolder: boundFolderPath
@@ -224,16 +234,11 @@ function buildMarkdownReport(input: {
 }
 
 function formatDerivedPathCollisionErrors(
-  vaultBindings: Map<string, string>,
+  expectedFolders: Map<string, string>,
   externalScan: ExternalScanResult
 ): string[] {
-  if (externalScan.accessErrors.length > 0) {
-    return [];
-  }
-
   const pathsByIdentity = new Map<string, { externalFolder: string; notePaths: string[] }>();
-  for (const notePath of vaultBindings.values()) {
-    const externalFolderPath = deriveExternalFolderPath(notePath, externalScan.rootPath);
+  for (const [notePath, externalFolderPath] of expectedFolders) {
     const identity = normalizePathForIdentity(externalFolderPath);
     const current = pathsByIdentity.get(identity);
     if (current) {

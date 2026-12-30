@@ -199,6 +199,23 @@ describe('reconcile executor', () => {
     }));
   });
 
+  it('does not carry a skipped binding when its marker arrives at another source after confirmation', async () => {
+    const rootPath = await createTempRoot(tempDirectories);
+    const sourcePath = path.join(rootPath, 'Old Alpha');
+    const targetPath = path.join(rootPath, 'Alpha');
+    const plan = buildPlan(rootPath, [
+      { currentExternalFolder: 'Old Alpha', kind: 'move', notePath: 'Alpha.md', sourcePath, targetExternalFolder: 'Alpha', targetPath, uuid: FIRST_UUID },
+      { kind: 'unavailable', notePath: 'Beta.md', targetExternalFolder: 'Beta', uuid: SECOND_UUID }
+    ]);
+    await writeMarker(sourcePath, FIRST_UUID);
+    await writeMarker(sourcePath, SECOND_UUID);
+    const result = await executeReconcilePlan({ journalRootPath: path.join(rootPath, 'journal'), plan });
+    expect(result.succeeded).toBe(false);
+    expect(result.journal.entries[0]?.message).toContain(SECOND_UUID);
+    await expect(readFile(markerPath(sourcePath, FIRST_UUID), 'utf8')).resolves.toContain(FIRST_UUID);
+    await expect(readFile(markerPath(sourcePath, SECOND_UUID), 'utf8')).resolves.toContain(SECOND_UUID);
+  });
+
   it('fails closed when source legacy and UUID-named markers conflict', async () => {
     const rootPath = await createTempRoot(tempDirectories);
     const sourcePath = path.join(rootPath, 'Old Alpha');
