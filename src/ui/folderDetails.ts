@@ -156,21 +156,24 @@ export function renderFolderDetails(parent: HTMLElement, node: LeafTreeNode, opt
     const competing = node.notes.filter((note) => note.association?.startsWith('exact') === true);
     if (competing.length > 1) {
       reportElement(evidence, 'p', 'These notes expect the same folder. Move or rename one to give each a distinct path before binding or repairing.');
-      const folders = new Map<string, string[]>();
+      const folders = new Map<string, { notePath: string; uuid: string }[]>();
       for (const note of competing) {
+        if (!note.uuid) {
+          continue;
+        }
         if (note.matchedFolders?.length === 0) {
           reportElement(evidence, 'p', `${note.notePath} · No verified folder in this scan.`);
         }
         for (const folder of note.matchedFolders ?? []) {
           const notes = folders.get(folder) ?? [];
-          notes.push(note.notePath);
+          notes.push({ notePath: note.notePath, uuid: note.uuid });
           folders.set(folder, notes);
         }
       }
       for (const [folder, notes] of folders) {
-        const pair = reportElement(evidence, 'p', `${notes.join(', ')} → ${folder} `);
-        if (host.openFolder) {
-          button(pair, 'Inspect folder', () => host.openFolder?.(folder));
+        const pair = reportElement(evidence, 'p', `${notes.map((note) => note.notePath).join(', ')} → ${folder} `);
+        if (host.inspectBinding) {
+          button(pair, 'Inspect folder', () => host.inspectBinding?.(folder, notes));
         }
       }
     }
@@ -361,10 +364,15 @@ export function renderFolderDetails(parent: HTMLElement, node: LeafTreeNode, opt
     if (node.inspection?.subtreeMarkers) {
       reportElement(target, 'p', 'Descendant marker evidence prevents creating a marker here. Inspect the marked subfolders.');
     }
+    renderExistingBindings(target, notePath);
+  }
+  function renderExistingBindings(target: HTMLElement, notePath: string): void {
+    const note = node.notes[0];
+    const uuid = note?.uuid;
     for (const folder of node.evidence?.relatedFolders ?? []) {
       reportElement(target, 'p', `This UUID was found at ${folder}. Repair will recheck that location before offering creation.`);
-      if (host.openFolder) {
-        button(target, 'Inspect existing binding', () => host.openFolder?.(folder));
+      if (host.inspectBinding && uuid && note.matchedFolders?.includes(folder)) {
+        button(target, 'Inspect existing binding', () => host.inspectBinding?.(folder, [{ notePath, uuid }]));
       }
     }
   }

@@ -229,6 +229,9 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V2 + no owner | Open a matching unmarked directory. An identified directory requires a choice of folder or verified owner. No search or binding. |
 | V2 + V12 | Compare notes and their UUID locations. A choice applies once. Block repairs. |
 | V3 + V15 | Recheck device-local hints. Ask before searching unless automatic search is enabled. |
+| Competing notes in Status | Offer only verified folders below the root. Recheck the original root, current owner and UUID on inspection. |
+| Completed search with a changed owner, or valid markers beside a conflicting legacy marker | Keep positive UUID observations for later repairs. Reject stale actions. |
+| Resolved root changes to a Unicode-equivalent directory | Keep caches separate. Reject delayed actions and require a fresh plan before writing. |
 | Any broad scan active | Keep local navigation available. Report busy and require manual retry. A rejected command leaves the running scan valid. |
 | Cancel or unload | Drain pending reads. Discard the cancelled result. |
 | Starting note changed during lookup | Offer Open or Review, including direct path checks and prompts. Revalidate the original context and marker on click. |
@@ -307,6 +310,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V2 + T23/T24 | Blocked overlap/conflict |
 | V2 target overlaps V3 note-derived target | Blocked identified-note topology conflict, even when the V3 marker is missing or drifted |
 | V2 + duplicate derived target V11 | Blocked duplicate-note-target |
+| Unfiltered Status sees a marker later hidden by exclusions | Recheck it in preview and confirmation. Block only conflicting adoption rows before journaling. |
 | V2 + duplicate matching external directories via case/Unicode | Blocked duplicate-target-directory |
 | V3 | Existing valid identity summarized; not adoptable |
 | V4/V5/V6 or unreadable YAML | Reserve the branch and warn. Keep unrelated exact matches adoptable. |
@@ -332,6 +336,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V3 + T4 | `already-correct` |
 | V3 + T0 + R2 | `move` actual folder to expected |
 | V3 + V2 or another V3 with the same destination | Classify affected moves as `competing-note-path`, including at confirmation. Keep other approved moves usable. |
+| A binding appears inside a source after preview | Check included descendants at confirmation and before rename. Keep unrelated moves eligible. |
 | Another binding shares or overlaps a source | Protect both branches even if one row is already blocked. |
 | A remembered copy is excluded, unchecked or discovered after preview | Recheck it before moving. Skip only affected moves on conflict or uncertainty. |
 | V3 renamed or assigned a different UUID after preview | Skip the stale move. Never promote a previously blocked row without a fresh preview. |
@@ -496,6 +501,7 @@ now reflected in the coverage ledger.
 | Full scan overlapping adoption | Retain newer verified evidence and positive marker observations from completed scans. Discard cancelled work. | Session |
 | Verified adoption, then Open | Recheck the adopted path and compare any other verified copies without a rescan | Plugin |
 | Deferred refresh with changed roots or exclusions | Keep the report stale and require manual refresh | Session |
+| Known marker becomes malformed before adoption or either repair direction | Reject the affected preview, confirmation or resume until the marker can be checked again. | Controller and storage |
 | Move blocked before rename | Allow resume after the conflict clears. Require inspection if rename was attempted. | Controller |
 | Completed journal with failed presentation | No repeated mutation; read-only targeted retry | Controller/session |
 | Zero, one, multiple, blocked or unreadable suggestions | Local reads only; sole suitable candidate can preselect; ambiguity requires choice | Dialog/controller/rendered |

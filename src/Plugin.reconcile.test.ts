@@ -40,6 +40,7 @@ vi.mock('./ReconcilePlanModal.ts', () => ({
 
 const alpha = '123e4567-e89b-42d3-a456-426614174000';
 const beta = '223e4567-e89b-42d3-a456-426614174000';
+const third = '323e4567-e89b-42d3-a456-426614174000';
 
 interface Commands {
   locations: FolderLocations;
@@ -56,36 +57,70 @@ describe('reconcile location checks', () => {
     await Promise.all(roots.splice(0).map(async (root) => rm(root, { force: true, recursive: true })));
   });
 
+  it('skips a source that gained an unavailable binding after preview and still moves its safe sibling', async () => {
+    const notes = new Map([['Alpha.md', alpha], ['Beta.md', beta], ['Gamma.md', third], ['Gamma/Gamma.md', '423e4567-e89b-42d3-a456-426614174000']]);
+    const { commands, root } = await prepareMoves(roots, notes);
+    await commands.runReconcileCommand();
+    const plan = preview.mock.calls[0]![0];
+    expect(plan.rows.filter((row) => row.kind === 'move').map((row) => row.uuid)).toEqual([alpha, beta]);
+    const nested = path.join(root, 'Archive', 'Alpha', 'Child');
+    await mkdir(nested);
+    await writeFile(path.join(nested, `${third}.exnf`), '');
+    // No Status refresh after the external sync.
+    await commands.runReconcileExecuteCommand(plan);
+    expect(await readdir(nested)).toEqual([`${third}.exnf`]);
+    expect(await readdir(path.join(root, 'Beta'))).toEqual([`${beta}.exnf`]);
+    expect(commands.locations.known(root, third)).toContain(nested);
+  });
+
+  it.each(['new binding', 'new duplicate', 'known excluded', 'ignored fixture'])(
+    'rechecks the source subtree and respects exclusions at confirmation (%s)',
+    async (scenario) => {
+      const notes = new Map([['Alpha.md', alpha], ['Beta.md', beta]]);
+      const { commands, plugin, root } = await prepareMoves(roots, notes);
+      await commands.runReconcileCommand();
+      const plan = preview.mock.calls[0]![0];
+      expect(plan.rows.map((row) => row.kind)).toEqual(['move', 'move']);
+
+      // A sync brings a new binding into the second source while the preview is open.
+      const nested = path.join(root, 'Archive', 'Beta', 'Work', 'Nested');
+      const uuid = scenario === 'new duplicate' ? alpha : third;
+      await mkdir(nested, { recursive: true });
+      await writeFile(path.join(nested, `${uuid}.exnf`), '');
+      if (scenario === 'new binding') {
+        notes.set('Gamma.md', third);
+      }
+      if (scenario === 'known excluded') {
+        commands.locations.observed(await scanExternalRoot(root));
+      }
+      if (scenario === 'known excluded' || scenario === 'ignored fixture') {
+        plugin.settings.externalRootIgnorePatterns = ['Work/'];
+      }
+      await commands.runReconcileExecuteCommand(plan);
+
+      const archive = path.join(root, 'Archive');
+      expect(await readdir(path.join(scenario === 'new duplicate' ? archive : root, 'Alpha'))).toEqual([`${alpha}.exnf`]);
+      if (scenario === 'ignored fixture') {
+        expect(commands.locations.known(root, uuid)).toEqual([]);
+        expect(await readdir(path.join(root, 'Beta', 'Work', 'Nested'))).toEqual([`${uuid}.exnf`]);
+      } else {
+        expect(commands.locations.known(root, uuid)).toContain(nested);
+        expect(await readdir(nested)).toEqual([`${uuid}.exnf`]);
+        await expect(readdir(path.join(root, 'Beta'))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+    }
+  );
+
   it.each(['excluded', 'unchecked', 'after preview', 'shared after preview', 'new owner after preview', 'disproved', 'ignored source', 'ignored destination'])(
     'checks known copies without moving the wrong folder or blocking a safe sibling (%s)',
     async (scenario) => {
-      const vault = await realpath(await mkdtemp(path.join(os.tmpdir(), 'exnf-reconcile-')));
-      roots.push(vault);
-      const root = path.join(vault, 'external');
-      const third = '323e4567-e89b-42d3-a456-426614174000';
       const shared = ['new owner after preview', 'shared after preview'].includes(scenario);
       const notes = new Map([['Alpha.md', alpha], ['Beta.md', beta]]);
       if (scenario === 'shared after preview') {
         notes.set('Gamma.md', third);
       }
-      const app = {
-        vault: {
-          adapter: { getBasePath: () => vault, read: async (file: string) => `---\nexnf: ${notes.get(file)!}\n---\n` },
-          configDir: '.test-config',
-          getMarkdownFiles: () => [...notes.keys()].map((file) => ({ path: file }))
-        },
-        workspace: { getLeavesOfType: () => [] }
-      } as unknown as App;
-      const plugin = new Plugin(app, { id: 'external-note-folders' } as PluginManifest);
-      plugin.settings = { ...DEFAULT_SETTINGS, externalRootIgnorePatterns: ['Backup/'], externalRootPath: root };
-      const commands = plugin as unknown as Commands;
-      commands.withProgressModal = async <T>(_title: string, _description: string, operation: () => Promise<T>): Promise<T> => operation();
+      const { commands, plugin, root } = await prepareMoves(roots, notes);
       const backup = path.join(root, 'Backup', 'Alpha');
-      for (const [name, uuid] of [['Alpha', alpha], ['Beta', beta]] as const) {
-        const folder = path.join(root, 'Archive', name);
-        await mkdir(folder, { recursive: true });
-        await writeFile(path.join(folder, `${uuid}.exnf`), '');
-      }
       await mkdir(backup, { recursive: true });
       const marker = path.join(backup, `${alpha}.exnf`);
       if (!shared) {
@@ -127,3 +162,27 @@ describe('reconcile location checks', () => {
     }
   );
 });
+
+async function prepareMoves(roots: string[], notes: Map<string, string>): Promise<{ commands: Commands; plugin: Plugin; root: string }> {
+  const vault = await realpath(await mkdtemp(path.join(os.tmpdir(), 'exnf-reconcile-')));
+  roots.push(vault);
+  const root = path.join(vault, 'external');
+  const app = {
+    vault: {
+      adapter: { getBasePath: () => vault, read: async (file: string) => `---\nexnf: ${notes.get(file)!}\n---\n` },
+      configDir: '.test-config',
+      getMarkdownFiles: () => [...notes.keys()].map((file) => ({ path: file }))
+    },
+    workspace: { getLeavesOfType: () => [] }
+  } as unknown as App;
+  const plugin = new Plugin(app, { id: 'external-note-folders' } as PluginManifest);
+  plugin.settings = { ...DEFAULT_SETTINGS, externalRootIgnorePatterns: ['Backup/'], externalRootPath: root };
+  const commands = plugin as unknown as Commands;
+  commands.withProgressModal = async <T>(_title: string, _description: string, operation: () => Promise<T>): Promise<T> => operation();
+  for (const [name, uuid] of [['Alpha', alpha], ['Beta', beta]] as const) {
+    const folder = path.join(root, 'Archive', name);
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, `${uuid}.exnf`), '');
+  }
+  return { commands, plugin, root };
+}

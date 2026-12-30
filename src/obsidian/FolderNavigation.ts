@@ -95,6 +95,24 @@ export class FolderNavigation {
     this.disposed = true;
   }
 
+  /** Status can outlive the root, the notes or the markers it displayed. */
+  public async inspectBinding(root: string, folder: string, notes: NavigationOwner[]): Promise<void> {
+    const [owner] = notes;
+    if (!owner) {
+      throw new Error('No binding to inspect.');
+    }
+    const fresh = await this.request(owner.notePath);
+    if (root !== fresh.root || notes.some((note) => !fresh.owners.some((entry) => entry.notePath === note.notePath && entry.uuid === note.uuid))) {
+      throw new Error('The root, note or binding changed. Refresh external folder status.');
+    }
+    const select = { ...fresh, owner };
+    const extras = await this.verifyMarker(select, folder);
+    if (notes.some((note) => note.uuid !== owner.uuid && !extras.includes(note.uuid))) {
+      throw new Error('Marker changed. Refresh external folder status.');
+    }
+    await this.launch(select, { extras, folder });
+  }
+
   public async open(source: string): Promise<void> {
     const slow = globalThis.setTimeout(() => {
       this.host.ui.notify(`Checking external folder for ${source}…`);
@@ -118,7 +136,7 @@ export class FolderNavigation {
 
   private async checkLocations(select: Selection): Promise<{ action: InitialOpenExternalFolderAction; matches: FolderCheck[] }> {
     const { owner, root } = select;
-    const expected: ExpectedExternalFolderState = await inspectExpectedExternalFolder({ externalRootPath: root, ...owner, rejectNonFileMarkers: true })
+    const expected: ExpectedExternalFolderState = await this.inspectExpected(root, owner)
       .catch((error: unknown) => {
         let folderPath: string;
         try {
@@ -130,9 +148,7 @@ export class FolderNavigation {
         return { folderPath, kind: 'unchecked' as const, message: String(error) };
       });
     this.live();
-    if (expected.kind === 'mismatched-marker') {
-      this.remember(root, expected.folderPath, expected.markerUuid.split(', '));
-    }
+    // Marker observations were recorded separately from the decision to open.
     const action = chooseInitialOpenExternalFolderAction({ expectedState: expected, identity: { kind: 'valid', uuid: owner.uuid } });
     let check: MarkerCheck = action.kind === 'open-expected' ? action.additionalMarkerUuids : null;
     if ('message' in expected) {
@@ -223,6 +239,10 @@ export class FolderNavigation {
     await this.launch(select, { extras: await this.verifyMarker(select, folder), folder });
   }
 
+  private async inspectExpected(root: string, owner: NavigationOwner): Promise<ExpectedExternalFolderState> {
+    return inspectExpectedExternalFolder({ externalRootPath: root, ...owner, observed: this.observe(root), rejectNonFileMarkers: true });
+  }
+
   private async launch(select: Selection, match: Destination): Promise<void> {
     const { owner, root, source } = select;
     this.live();
@@ -255,8 +275,8 @@ export class FolderNavigation {
 
   private async markerCheck(select: Selection, folder: string): Promise<MarkerCheck> {
     const { owner: { uuid }, root } = select;
-    const uuids = root === folder ? await inspectRootMarkerUuids(root) : (await inspectNavigationFolder(root, folder)).uuids;
-    this.remember(root, folder, uuids);
+    const observed = this.observe(root);
+    const uuids = root === folder ? await inspectRootMarkerUuids(root, observed) : (await inspectNavigationFolder(root, folder, observed)).uuids;
     if (!uuids.includes(uuid)) {
       return null;
     }
@@ -283,7 +303,6 @@ export class FolderNavigation {
       }
       this.host.locations.checked(root, uuid, folder, extras !== null);
       if (extras) {
-        this.remember(root, folder, extras);
         matches.push({ extras, folder });
       }
     }
@@ -306,6 +325,13 @@ export class FolderNavigation {
       }
     }
     return [...distinct.values(), ...unchecked];
+  }
+
+  private observe(root: string): (folder: string, uuids: string[]) => void {
+    return (folder, uuids): void => {
+      this.live();
+      this.host.locations.observedMarkers(root, uuids.map((uuid) => ({ folderPath: folder, uuid })));
+    };
   }
 
   private async present(select: Selection, matches: FolderCheck[]): Promise<void> {
@@ -355,13 +381,6 @@ export class FolderNavigation {
     }
   }
 
-  private remember(root: string, folder: string, uuids: string[]): void {
-    this.live();
-    for (const uuid of uuids) {
-      this.host.locations.checked(root, uuid, folder, true);
-    }
-  }
-
   private async request(source: string): Promise<Request> {
     const settings = this.host.settings();
     const exclusions = JSON.stringify([settings.externalRootIgnorePatterns, settings.templateExcludePatterns ?? []]);
@@ -403,11 +422,13 @@ export class FolderNavigation {
         dismiss();
       }
     }, { cancellable: true });
-    await this.validate(select);
-    if (identity(scan.rootPath) !== identity(root)) {
+    this.live();
+    if (scan.rootPath !== root) {
       throw new Error('Search root changed. Run Open again.');
     }
+    // The coordinator discarded cancelled reads. A stale request only invalidates presentation.
     this.host.locations.observed(scan);
+    await this.validate(select);
     const { matches } = await this.checkLocations(select);
     const plan = buildOpenExternalFolderRecoveryPlan({
       ...owner,
@@ -437,7 +458,7 @@ export class FolderNavigation {
             throw new Error(plan.errors.join(' '));
           }
           await this.validate(select);
-          const current = await inspectExpectedExternalFolder({ ...owner, externalRootPath: root, rejectNonFileMarkers: true });
+          const current = await this.inspectExpected(root, owner);
           if (JSON.stringify(current) !== JSON.stringify(expectedState) || (await this.matches(select, expectedState.folderPath)).length) {
             throw new Error('The destination or known marker locations changed. Run Open again.');
           }
@@ -451,14 +472,15 @@ export class FolderNavigation {
   private async unbound(request: Request): Promise<void> {
     const { root, source } = request;
     const folder = deriveExternalFolderPath(source, root);
-    const { exists, uuids } = await inspectNavigationFolder(root, folder);
+    const observed = this.observe(root);
+    const { exists, uuids } = await inspectNavigationFolder(root, folder, observed);
     if (!exists) {
       throw new Error(`Folder unavailable on this device: ${folder}`);
     }
     if (!uuids.length) {
       const recheck = async (): Promise<void> => {
         await this.validate(request);
-        const current = await inspectNavigationFolder(root, folder);
+        const current = await inspectNavigationFolder(root, folder, observed);
         if (!current.exists || current.uuids.length) {
           throw new Error('Folder or marker changed. Run Open again.');
         }
@@ -478,7 +500,6 @@ export class FolderNavigation {
       }
       return;
     }
-    this.remember(root, folder, uuids);
     const [uuid] = uuids;
     if (!uuid || uuids.length !== 1) {
       throw new Error(`Multiple marker identifiers in ${folder}. Review External folder status.`);
@@ -493,7 +514,7 @@ export class FolderNavigation {
     const recheck = async (): Promise<void> => {
       const freshOwners = await findMarkerOwners(this.app, uuid, this.host.settings().templateExcludePatterns);
       await this.validate(request);
-      const current = await inspectNavigationFolder(root, folder);
+      const current = await inspectNavigationFolder(root, folder, observed);
       if (freshOwners.length !== 1 || freshOwners[0] !== owner || current.uuids.length !== 1 || current.uuids[0] !== uuid) {
         throw new Error('Owner or marker changed. Run Open again.');
       }
@@ -527,7 +548,7 @@ export class FolderNavigation {
     if (fresh.exclusions !== request.exclusions) {
       throw new Error('Folder exclusions changed. Run Open again.');
     }
-    if (identity(fresh.root) !== identity(request.root) || JSON.stringify(fresh.owners) !== JSON.stringify(request.owners)) {
+    if (fresh.root !== request.root || JSON.stringify(fresh.owners) !== JSON.stringify(request.owners)) {
       throw new Error('The root, note or binding changed. Run Open again.');
     }
   }

@@ -1,5 +1,6 @@
 import type { WorkspaceLeaf } from 'obsidian';
 
+import path from 'node:path';
 import {
   beforeEach,
   describe,
@@ -10,15 +11,18 @@ import {
 
 import type { AuditScanOptions } from '../storage/auditScan.ts';
 import type { LeafReportHost } from '../ui/leafReportView.ts';
+import type { LeafReportTabOptions } from './LeafReportTab.ts';
 
 import { auditFixture } from '../../test/support/auditFixture.ts';
 import { scanAdoptionAudit } from '../storage/auditScan.ts';
+import { resolveExternalRootPath } from '../storage/boundExternalFolder.ts';
 import { scanExternalRoot } from '../storage/scanExternalRoot.ts';
 import { mountLeafReport } from '../ui/leafReportView.ts';
 import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
 import { LeafReportTab } from './LeafReportTab.ts';
 
 vi.mock('../storage/auditScan.ts', () => ({ scanAdoptionAudit: vi.fn() }));
+vi.mock('../storage/boundExternalFolder.ts', () => ({ resolveExternalRootPath: vi.fn() }));
 vi.mock('../ui/leafReportView.ts', () => ({ mountLeafReport: vi.fn() }));
 
 const snapshot = auditFixture(2);
@@ -28,8 +32,9 @@ const status = vi.fn();
 const update = vi.fn();
 const hosts: LeafReportHost[] = [];
 
-function tab(scans: ExternalScanCoordinator): LeafReportTab {
+function tab(scans: ExternalScanCoordinator, inspectBinding?: LeafReportTabOptions['inspectBinding']): LeafReportTab {
   const view = new LeafReportTab({} as WorkspaceLeaf, {
+    ...(inspectBinding ? { inspectBinding } : {}),
     externalRoot: (): string => snapshot.externalRoot,
     mutationState: (): import('../ui/auditSession.ts').AuditMutationState => ({ active: false, activity: 0, sequence: 0 }),
     observed,
@@ -56,6 +61,22 @@ describe('shared scans across external folder status tabs', () => {
     }));
   });
 
+  it('routes binding inspection through the original resolved root and excludes browsing the root as a binding', async () => {
+    const root = path.resolve('physical-root');
+    vi.mocked(resolveExternalRootPath).mockResolvedValueOnce(root);
+    const inspect = vi.fn<NonNullable<LeafReportTabOptions['inspectBinding']>>();
+    const view = tab(new ExternalScanCoordinator(), inspect);
+    await view.onOpen();
+    const notes = [{ notePath: 'Folder.md', uuid: '11111111-1111-4111-8111-111111111111' }];
+    const open = hosts[0]!.inspectBinding!;
+    await open(path.join(snapshot.externalRoot, 'Moved'), notes);
+    expect(inspect).toHaveBeenCalledExactlyOnceWith(root, path.join(root, 'Moved'), notes);
+    await expect(open(snapshot.externalRoot, notes)).rejects.toThrow('escapes');
+    await expect(open(path.resolve('elsewhere'), notes)).rejects.toThrow('escapes');
+    view.shutdown();
+    await expect(open(path.join(snapshot.externalRoot, 'Moved'), notes)).rejects.toThrow('Refresh');
+    expect(inspect).toHaveBeenCalledOnce();
+  });
   it('rejects other tabs and Open without queuing them, and lets the busy notice cancel the active tab', async () => {
     const scans = new ExternalScanCoordinator(busy);
     const reading = Promise.withResolvers<undefined>();

@@ -10,7 +10,6 @@ import type { ExternalScanResult } from '../core/verify.ts';
 
 import { pathsOverlap } from '../core/groupAdoption.ts';
 import { PathBranches } from '../core/pathBranches.ts';
-import { normalizePathForIdentity as identity } from '../core/pathPolicy.ts';
 import { isCanonicalUuid } from '../core/uuid.ts';
 
 /** Positive observations only. Never infer absence from a partial or filtered scan. */
@@ -39,7 +38,7 @@ export class FolderLocations {
     }
   }
 
-  /** Reconcile checks many moves against the same device snapshot. */
+  /** Bulk adoption and Reconcile check many targets against the same device snapshot. */
   public indexedForWrites(root: string): (uuid: string, targetPath: string) => string[] {
     const folders = new PathBranches();
     for (const paths of this.entries(root).values()) {
@@ -154,7 +153,8 @@ export class FolderLocations {
   }
 
   private key(root: string): string {
-    return `external-note-folders:locations:${identity(path.resolve(root))}`;
+    // Resolved device roots can differ only in Unicode composition or case.
+    return `external-note-folders:locations:${path.resolve(root)}`;
   }
 
   // Obsidian 1.8.0–1.8.6 lacks the vault-scoped helpers. Never fall back to the non-unique vault name.

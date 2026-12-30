@@ -40,7 +40,11 @@ interrupted, choose **Review pending operation** before trying another change.
 
 Path-drift moves retain stricter checks: incomplete scan coverage can disable a
 move even when the note and local marker match. The scoped adoption and missing-marker
-repair policies do not authorize moving an existing binding.
+repair policies do not authorize moving an existing binding. Reconcile checks
+the source folder, its ancestors and included descendants at confirmation
+and again before each rename. A nested binding that appeared after preview
+blocks that move. Both repair directions and resumed operations recheck
+remembered copies even when a marker has become unreadable.
 
 For details, see [the command reference](#commands),
 [External folder status](#external-folder-status), and
@@ -241,8 +245,11 @@ your notes, markers and files unchanged.
   can inspect each verified folder without saving a preference. If a known
   copy becomes unreadable, it stays visible as unchecked and no copy opens
   automatically. A marker at the external root counts as conflict evidence.
-  Resolve the conflict before repairing a binding. EXNF remembers verified
-  markers from completed checks and writes, including a rejected preview.
+  Status omits the root from inspection choices and rechecks the selected
+  folder, note and UUID when you click **Inspect folder**.
+  Resolve the conflict before repairing a binding. EXNF remembers valid
+  markers even if other markers conflict or the original note changes
+  during a completed search. Cancelling a search discards its observations.
   If you rename a note after Setup, Open can find the original folder without
   another scan. Repair checks remembered copies before creating a marker.
 
@@ -261,7 +268,9 @@ Confirm **Create marker** only after checking the owner, UUID and target.
 Folder creation and candidate adoption require a separate choice from the
 identified note. Before writing, EXNF checks that one note owns the UUID and
 that the chosen destination has no conflicting binding above or below it.
-After changing exclusions, run Open again to get current recovery choices.
+Delayed actions and confirmed moves check the resolved external root again.
+Two roots with visually identical names can be different directories. After
+changing the root or exclusions, run Open again for current recovery choices.
 Use **Report external folder drift** for a broader diagnosis.
 
 Detailed behavior lives in
@@ -337,7 +346,9 @@ from external-folder ignore settings. Refresh **External folder status** after
 changing it. Scan details and exports disclose the configured patterns and count
 of excluded files or directory subtrees; coverage refers to eligible notes only.
 For exact-path adoption, an unreadable note or invalid identity reserves its
-branch. EXNF reports it and keeps unrelated safe matches available. An
+branch. The preview and confirmation also recheck remembered markers,
+including copies under newly excluded folders. EXNF reports blocked rows
+and keeps unrelated safe matches available. An
 identified note still reserves its branch when this device cannot fit its
 external path. Changing the
 patterns invalidates previews; legacy group-adoption recovery requires restoring

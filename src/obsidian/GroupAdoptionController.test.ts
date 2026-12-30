@@ -47,6 +47,7 @@ import {
 } from '../storage/groupAdoptionJournal.ts';
 import { findKnownMarkerConflicts } from '../storage/markerRepairInspection.ts';
 import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
+import { FolderLocations } from './FolderLocations.ts';
 import { GroupAdoptionController } from './GroupAdoptionController.ts';
 import { checkSetupAdoption } from './setupAdoption.ts';
 
@@ -56,7 +57,9 @@ vi.mock('obsidian', async (importOriginal) => ({
   ...await importOriginal<typeof import('obsidian')>(),
   Modal: class {
     public contentEl = {
-      createEl: (_tag: string, options?: { text: string }): unknown => options?.text === 'Confirm move' ? confirmMove : { setText: moveMessage },
+      createDiv: (): unknown => ({ empty: vi.fn() }),
+      createEl: (_tag: string, options?: { text: string }): unknown =>
+        options?.text === 'Confirm move' ? confirmMove : { createEl: vi.fn(), empty: vi.fn(), setText: moveMessage },
       querySelectorAll: (): never[] => []
     };
 
@@ -449,6 +452,62 @@ describe('folder adoption controller recovery', () => {
     abort.abort();
     await expect(f.controller.preview(f.folder, 'Old.md', true, abort.signal)).rejects.toThrow();
     expect(f.observed).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['adopt', 'move note'])('retains Status evidence through %s preview, confirmation and resume for an existing UUID', async (action) => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    await f.addNote('Old.md', content);
+    const signal = new AbortController().signal;
+    async function preview(): Promise<GroupAdoptionPlan> {
+      return (await f.controller.preview(f.folder, 'Old.md', false, signal)).plan;
+    }
+    if (action === 'move note') {
+      await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    }
+    const plan = action === 'move note'
+      ? buildNoteRepair(await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder)), f.folder, { aliases: [], path: 'Old.md' }, 0, [])
+      : await preview();
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), plan, content);
+    const malformed = await rememberChangedCopy(f, uuid);
+    if (action === 'move note') {
+      await f.controller.repair(f.folder, 'note');
+      expect(confirmMove.disabled).toBe(true);
+      expect(moveMessage).toHaveBeenLastCalledWith(expect.stringContaining(malformed));
+    } else {
+      await expect(preview()).rejects.toThrow(malformed);
+    }
+    await expect(f.controller.execute(plan, content)).rejects.toThrow(malformed);
+    await expect(f.controller.resume(file)).rejects.toThrow(malformed);
+    expect((await readGroupJournal(file)).stage).toBe('marker');
+    expect(await readdir(f.folder)).toEqual(action === 'move note' ? [`${uuid}.exnf`] : []);
+    expect(await readFile(f.absolute('Old.md'), 'utf8')).toBe(content);
+    expect(f.processFrontMatter).not.toHaveBeenCalled();
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(await f.controller.pending()).toEqual([]);
+  });
+
+  it('stops a note repair when a remembered copy becomes unreadable after the alias write', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    await f.addNote('Old.md', content);
+    await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    const snapshot = await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder));
+    const plan = buildNoteRepair(snapshot, f.folder, { aliases: [], path: 'Old.md' }, 0, []);
+    f.processFrontMatter.mockImplementationOnce(async (file, update) => {
+      await f.writeFrontmatter(file, update);
+      await rememberChangedCopy(f, uuid);
+    });
+    await expect(f.controller.execute(plan, content)).rejects.toThrow('Known marker cannot be checked');
+    expect(f.renameFile).not.toHaveBeenCalled();
+    const [file] = await f.controller.pending();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: false, stage: 'move' });
+    await rm(path.join(path.dirname(f.folder), 'Backup', 'bad.exnf'));
+    await f.controller.resume(file!);
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(f.processFrontMatter).toHaveBeenCalledOnce();
   });
 
   it('checks a remembered copy at preview and confirmation of a selected external move', async () => {
@@ -952,4 +1011,27 @@ function noteFile(relative: string): TFile {
   const file = new TFile();
   file.path = relative;
   return file;
+}
+
+async function rememberChangedCopy(f: ReturnType<typeof createFixture>, uuid: string): Promise<string> {
+  const root = path.dirname(f.folder);
+  const backup = path.join(root, 'Backup');
+  const marker = path.join(backup, `${uuid}.exnf`);
+  const malformed = path.join(backup, 'bad.exnf');
+  await mkdir(backup);
+  await writeFile(marker, '');
+  const locations = new FolderLocations(f.app);
+  f.observed.mockImplementation((snapshot) => {
+    locations.observed(snapshot.external);
+  });
+  f.observed(await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'unfiltered' }));
+  expect(locations.known(root, uuid)).toContain(backup);
+  await rename(marker, malformed);
+  f.assertNoKnownConflict.mockImplementation(async (external, target, id = '') => {
+    const known = locations.knownForWrite(external, id, target);
+    if ((await findKnownMarkerConflicts(external, target, id, known)).length) {
+      throw new Error('Conflicting marker');
+    }
+  });
+  return malformed;
 }

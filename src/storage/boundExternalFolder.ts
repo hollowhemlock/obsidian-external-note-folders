@@ -40,6 +40,7 @@ export type EnsureExpectedBoundExternalFolderResult =
 export interface ExpectedExternalFolderInput {
   externalRootPath: string;
   notePath: string;
+  observed?: MarkerObserver;
   rejectNonFileMarkers?: boolean;
   uuid: string;
 }
@@ -69,6 +70,8 @@ interface FolderMarkerInspection {
   markerConflict: { markerPath: string; message: string } | null;
   uuids: string[];
 }
+
+type MarkerObserver = (folder: string, uuids: string[]) => void;
 
 export async function assertExpectedMarkerMatches(input: ExpectedExternalFolderInput): Promise<void> {
   const inspection = await inspectExpectedExternalFolder(input);
@@ -180,19 +183,23 @@ export async function inspectExpectedExternalFolder(
 }
 
 /** Inspect only this directory. Never infer an unmarked folder from unreadable marker evidence. */
-export async function inspectNavigationFolder(root: string, absolutePath: string): Promise<{ exists: boolean; uuids: string[] }> {
+export async function inspectNavigationFolder(
+  root: string,
+  absolutePath: string,
+  observed?: MarkerObserver
+): Promise<{ exists: boolean; uuids: string[] }> {
   if (!await navigationFolderExists(root, absolutePath)) {
     return { exists: false, uuids: [] };
   }
-  return { exists: true, uuids: await readNavigationMarkerUuids(absolutePath) };
+  return { exists: true, uuids: await readNavigationMarkerUuids(absolutePath, observed) };
 }
 
 /** Recheck root-level conflict evidence without admitting the root as a folder destination. */
-export async function inspectRootMarkerUuids(root: string): Promise<string[]> {
+export async function inspectRootMarkerUuids(root: string, observed?: MarkerObserver): Promise<string[]> {
   if (await resolveExternalRootPath(root) !== root) {
     throw new Error('External root changed during inspection.');
   }
-  return readNavigationMarkerUuids(root);
+  return readNavigationMarkerUuids(root, observed);
 }
 
 /** Compare only verified directories. Case variants can name one physical folder or two. */
@@ -425,12 +432,16 @@ function getOpenCommand(): { arguments: string[]; detached: boolean; file: strin
   };
 }
 
-async function inspectFolderMarkers(folderPath: string, options: { rejectNonFileMarkers?: boolean }): Promise<FolderMarkerInspection> {
+async function inspectFolderMarkers(
+  folderPath: string,
+  options: { observed?: MarkerObserver | undefined; rejectNonFileMarkers?: boolean }
+): Promise<FolderMarkerInspection> {
   const entries = await readdir(folderPath, {
     encoding: 'utf8',
     withFileTypes: true
   });
   const parsedMarkers: ParsedExnfMarkerFile[] = [];
+  let malformedMarker: FolderMarkerInspection['malformedMarker'] = null;
 
   for (const entry of entries) {
     if (!entry.isFile() && !options.rejectNonFileMarkers) {
@@ -456,27 +467,23 @@ async function inspectFolderMarkers(folderPath: string, options: { rejectNonFile
         uuid: marker.uuid
       });
     } catch (error: unknown) {
-      return {
-        malformedMarker: {
-          markerPath,
-          message: toError(error).message
-        },
-        markerConflict: null,
-        uuids: []
-      };
+      malformedMarker ??= { markerPath, message: toError(error).message };
     }
   }
 
+  // Retain every positive observation even if another marker prevents opening this folder.
+  const uuids = [...new Set(parsedMarkers.map((marker) => marker.uuid))].sort();
+  options.observed?.(folderPath, uuids);
   const legacyMarkerConflict = findLegacyMarkerConflict(parsedMarkers);
   return {
-    malformedMarker: null,
+    malformedMarker,
     markerConflict: legacyMarkerConflict
       ? {
         markerPath: legacyMarkerConflict.legacyMarkerPath,
         message: formatLegacyMarkerConflictMessage(legacyMarkerConflict)
       }
       : null,
-    uuids: [...new Set(parsedMarkers.map((marker) => marker.uuid))].sort()
+    uuids
   };
 }
 
@@ -498,8 +505,8 @@ function isPathAlreadyExistsError(error: unknown): boolean {
   );
 }
 
-async function readNavigationMarkerUuids(folder: string): Promise<string[]> {
-  const markers = await inspectFolderMarkers(folder, { rejectNonFileMarkers: true });
+async function readNavigationMarkerUuids(folder: string, observed?: MarkerObserver): Promise<string[]> {
+  const markers = await inspectFolderMarkers(folder, { observed, rejectNonFileMarkers: true });
   const issue = markers.markerConflict ?? markers.malformedMarker;
   if (issue) {
     throw new Error(`Cannot verify external folder marker at ${issue.markerPath}: ${issue.message}`);

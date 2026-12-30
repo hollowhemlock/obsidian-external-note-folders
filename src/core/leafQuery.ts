@@ -17,6 +17,7 @@ export interface LeafNoteMatch {
   matchedFolders?: string[];
   notePath: string;
   status: string;
+  uuid?: string;
 }
 export interface LeafQuery {
   category: 'all' | 'ordinary' | LeafCategory;

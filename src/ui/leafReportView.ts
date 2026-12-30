@@ -78,6 +78,7 @@ export interface LeafReportHost {
   exportReport?: (name: string) => Promise<void>;
   exportStatus?: (nodes: LeafTreeNode[], filtered: boolean) => Promise<void>;
   initialContext?: ScanContext;
+  inspectBinding?: (folder: string, notes: { notePath: string; uuid: string }[]) => Promise<void>;
   openFolder?: (folderPath: string) => Promise<void>;
   openNote?: (notePath: string) => Promise<void>;
   openTemplateSettings?: () => void;

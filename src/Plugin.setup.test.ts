@@ -58,6 +58,16 @@ vi.mock('./storage/boundExternalFolder.ts', async (importOriginal) => ({
   openExternalFolderInFileManager: vi.fn(async () => undefined)
 }));
 
+const adoption = vi.hoisted(() => vi.fn<(plan: AdoptionPlan) => void>());
+vi.mock('./AdoptionPlanModal.ts', () => ({
+  AdoptionPlanModal: class {
+    public constructor(_app: App, private readonly plan: AdoptionPlan) {}
+    public open(): void {
+      adoption(this.plan);
+    }
+  }
+}));
+
 const reconcile = vi.hoisted(() => vi.fn<(plan: ReconcilePlan) => void>());
 vi.mock('./ReconcilePlanModal.ts', () => ({
   ReconcilePlanModal: class {
@@ -101,6 +111,7 @@ interface SetupCommands {
   mutationSequence: number;
   observeAudit: (scan: Awaited<ReturnType<typeof scanExternalRoot>>) => Promise<void>;
   openRecoveryModal: (plan: OpenExternalFolderRecoveryPlan, opened: null | string) => void;
+  runAdoptionExecuteCommand: (plan: AdoptionPlan) => Promise<void>;
   runAdoptionResumeCommand: (journalPath: string) => Promise<void>;
   runAssignUuidCommand: () => Promise<void>;
   runMutatingCommand: (action: string, operation: () => Promise<unknown>) => Promise<void>;
@@ -327,6 +338,108 @@ describe('setup command safety', () => {
     }
     expect(f.writeNote).not.toHaveBeenCalled();
     expect(await readdir(folder)).toEqual(stage === 'marker' ? [] : [`${UUID}.exnf`]);
+  });
+
+  it('keeps observations and delayed recovery separate for distinct Unicode-equivalent roots', async () => {
+    const f = await createFixture();
+    const { first, second } = await equivalentRoots(f);
+    Object.assign(f.plugin.settings, { automaticFolderSearch: true, externalRootPath: first });
+    Object.assign(f.frontmatter, { exnf: UUID });
+    Object.assign(f.file, { path: 'Research.md' });
+    f.plugin.app.vault.adapter.list = async (): Promise<{ files: string[]; folders: string[] }> => ({ files: [f.file.path], folders: [] });
+    vi.spyOn(f.commands, 'getActiveMarkdownFile').mockReturnValue(f.file);
+    const progress = vi.spyOn(NavigationUi.prototype, 'progress').mockReturnValue(() => undefined);
+    try {
+      await f.commands.runOpenExternalFolderCommand();
+    } finally {
+      progress.mockRestore();
+    }
+    const modal = recovery.mock.calls[0]![0];
+    expect(modal.plan.canCreateExpected).toBe(true);
+    f.commands.locations.checked(first, OTHER_UUID, path.join(first, 'Old'), true);
+    f.plugin.settings.externalRootPath = second;
+    if (first === second) {
+      expect(f.commands.locations.known(second, OTHER_UUID)).toEqual([path.join(first, 'Old')]);
+      return;
+    }
+    await expect(modal.onCreateExpected()).rejects.toThrow(/root.*changed/iu);
+    expect(f.commands.locations.known(second, OTHER_UUID)).toEqual([]);
+    expect(await readdir(first)).toEqual([]);
+    expect(await readdir(second)).toEqual([]);
+    expect(openExternalFolderInFileManager).not.toHaveBeenCalled();
+  });
+
+  it('rejects Reconcile and bulk adoption confirmed against a different Unicode-equivalent root', async () => {
+    const f = await createFixture();
+    const { first, second } = await equivalentRoots(f);
+    f.plugin.settings.externalRootPath = first;
+    f.frontmatter['exnf'] = UUID;
+    f.addOwner('Beta.md');
+    await writeFile(path.join(f.root, 'Beta.md'), 'unassigned');
+    for (const root of new Set([first, second])) {
+      await mkdir(path.join(root, 'Old'));
+      await writeFile(path.join(root, 'Old', `${UUID}.exnf`), '');
+      await mkdir(path.join(root, 'Beta'));
+    }
+    await f.commands.runReconcileCommand();
+    const move = reconcile.mock.calls[0]![0];
+    expect(move.rows[0]?.kind).toBe('move');
+    const { plan } = await f.commands.buildExactPathAdoptionAnalysis();
+    expect(plan.summary.adoptableLeafMatches).toBe(1);
+    f.plugin.settings.externalRootPath = second;
+    await f.commands.runReconcileExecuteCommand(move);
+    if (first === second) {
+      expect(await readdir(first)).toContain('Alpha');
+      return;
+    }
+    await f.commands.runAdoptionExecuteCommand(plan);
+    expect(adoption.mock.calls[0]?.[0].externalRootPath).toBe(second);
+    for (const root of [first, second]) {
+      expect(await readdir(root)).toContain('Old');
+      expect(await readdir(path.join(root, 'Beta'))).toEqual([]);
+    }
+    expect(f.writeNote).not.toHaveBeenCalled();
+  });
+
+  it.each(['preview', 'confirmation', 'removed'])('rechecks Status markers for bulk adoption at %s without stranding siblings', async (when) => {
+    const f = await createFixture();
+    const root = await realpath(f.root);
+    const backup = path.join(root, 'Alpha', 'build');
+    const marker = path.join(backup, `${UUID}.exnf`);
+    const beta = path.join(root, 'Beta');
+    await mkdir(backup);
+    await mkdir(beta);
+    f.addOwner('Beta.md');
+    await writeFile(path.join(root, 'Beta.md'), 'unassigned');
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    f.plugin.settings.externalRootIgnorePatterns = ['Alpha/build/'];
+    const earlier = when === 'confirmation' ? (await f.commands.buildExactPathAdoptionAnalysis()).plan : undefined;
+    await writeFile(marker, '');
+    await f.commands.observeAudit((await scanAdoptionAudit(f.targetPath, root, { statusScanMode: 'unfiltered' })).external);
+    if (when === 'removed') {
+      await rm(marker);
+    }
+    if (earlier) {
+      expect(earlier.summary.adoptableLeafMatches).toBe(2);
+      await f.commands.runAdoptionExecuteCommand(earlier);
+      expect(adoption.mock.calls[0]?.[0].summary).toMatchObject({ adoptableLeafMatches: 1, blockedCandidates: 1 });
+      expect(f.writeNote).not.toHaveBeenCalled();
+      expect(await readdir(beta)).toEqual([]);
+      expect(await readdir(root)).not.toContain('.test-config');
+    }
+    const { plan } = await f.commands.buildExactPathAdoptionAnalysis();
+    if (when === 'removed') {
+      expect(plan.summary.adoptableLeafMatches).toBe(2);
+      return;
+    }
+    expect(plan.summary).toMatchObject({ adoptableLeafMatches: 1, blockedCandidates: 1 });
+    expect(plan.markdownReport).toContain(backup);
+    expect(plan.rows).toContainEqual(expect.objectContaining({ notePath: 'Alpha.md', reason: 'known-marker-conflict' }));
+    await f.commands.runAdoptionExecuteCommand(plan);
+    expect(await readdir(beta)).toEqual([expect.stringMatching(/\.exnf$/u)]);
+    expect(f.writeNote).toHaveBeenCalledOnce();
+    expect(f.writeNote.mock.calls[0]![0].path).toBe('Beta.md');
+    expect(await readdir(f.targetPath)).toEqual(['build']);
   });
 
   it('rejects a resumed bulk UUID claimed by a newly synced note outside the target branch', async () => {
@@ -940,6 +1053,14 @@ describe('setup command safety', () => {
       targetPath,
       writeNote
     };
+  }
+
+  async function equivalentRoots(f: SetupFixture): Promise<{ first: string; second: string }> {
+    const first = path.join(f.root, 'Caf\u00e9');
+    const second = path.join(f.root, 'Cafe\u0301');
+    await mkdir(first);
+    await mkdir(second, { recursive: true });
+    return { first: await realpath(first), second: await realpath(second) };
   }
 
   async function recoveryFixture(): Promise<{

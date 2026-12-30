@@ -26,7 +26,9 @@ import {
 } from '../core/marker.ts';
 import { assertPathIsWithinRoot } from '../core/pathPolicy.ts';
 import { blockReconcileLocations } from '../core/reconcilePlan.ts';
+import { resolveExternalRootPath } from './boundExternalFolder.ts';
 import { findKnownMarkerConflicts } from './markerRepairInspection.ts';
+import { inspectSetupTarget } from './setupTarget.ts';
 
 const JSON_INDENT = 2;
 
@@ -57,20 +59,52 @@ export interface ReconcileJournalEntry {
   uuid: string;
 }
 
-/** Recheck only remembered copies and overlaps. An unreadable hint blocks only the affected move. */
+interface MoveEvidence {
+  configuredRoot?: () => string;
+  ignorePatterns?: readonly string[];
+  observedMarkers?: (root: string, markers: readonly { folderPath: string; uuid: string }[]) => void;
+}
+
+/** Recheck remembered copies and overlaps. At confirmation, refresh every movable source before indexing conflicts. */
 export async function checkReconcileLocations(
   plan: ReconcilePlan,
   locations: {
     indexedForWrites: (root: string) => (uuid: string, path: string) => string[];
     known: (root: string, uuid: string) => string[];
+    observedMarkers: NonNullable<MoveEvidence['observedMarkers']>;
   },
   ignorePatterns: readonly string[],
-  currentOwners: Iterable<string>
+  currentOwners: Iterable<string>,
+  stage: 'confirmation' | 'preview' = 'preview'
 ): Promise<ReconcilePlan> {
   if (!plan.rows.some((row) => row.kind === 'move')) {
     return plan;
   }
   const root = plan.externalRootPath;
+  const matcher = buildExternalRootIgnoreMatcher(root, ignorePatterns);
+  const blockers = new Map<string, string>();
+  const observed: { folderPath: string; uuid: string }[] = [];
+  for (const row of plan.rows) {
+    if (row.kind !== 'move') {
+      continue;
+    }
+    if (matcher.errors.length || matcher.ignoresAbsoluteDirectoryPath(row.sourcePath) || matcher.ignoresAbsoluteDirectoryPath(row.targetPath)) {
+      blockers.set(row.uuid, 'External exclusions are invalid or now exclude the source or destination. Run reconcile again.');
+    } else if (stage === 'confirmation') {
+      try {
+        await assertSafeMoveSource(root, row.sourcePath, {
+          ignorePatterns,
+          observedMarkers: (_root, markers) => {
+            observed.push(...markers);
+          }
+        });
+      } catch (error: unknown) {
+        blockers.set(row.uuid, `Could not verify the source folder: ${String(error)}`);
+      }
+    }
+  }
+  // One source can contain a newly synced copy of another row's UUID, even an earlier row.
+  locations.observedMarkers(root, observed);
   const known = locations.indexedForWrites(root);
   const reserved = reservedUuids(plan, currentOwners);
   const shared = new Set<string>();
@@ -83,17 +117,11 @@ export async function checkReconcileLocations(
       seen.add(folder);
     }
   }
-  const matcher = buildExternalRootIgnoreMatcher(root, ignorePatterns);
-  const blockers = new Map<string, string>();
   for (const row of plan.rows) {
-    if (row.kind !== 'move') {
+    if (row.kind !== 'move' || blockers.has(row.uuid)) {
       continue;
     }
     const { sourcePath, targetPath, uuid } = row;
-    if (matcher.errors.length || matcher.ignoresAbsoluteDirectoryPath(sourcePath) || matcher.ignoresAbsoluteDirectoryPath(targetPath)) {
-      blockers.set(uuid, 'External exclusions are invalid or now exclude the source or destination. Run reconcile again.');
-      continue;
-    }
     try {
       if (shared.has(sourcePath)) {
         await assertNoSymlinkInMovePath(root, sourcePath);
@@ -111,11 +139,13 @@ export async function checkReconcileLocations(
   return blockReconcileLocations(plan, blockers);
 }
 
-export async function executeReconcilePlan(input: {
-  currentOwners?: Iterable<string>;
-  journalRootPath: string;
-  plan: ReconcilePlan;
-}): Promise<ReconcileExecutionResult> {
+export async function executeReconcilePlan(
+  input: {
+    currentOwners?: Iterable<string>;
+    journalRootPath: string;
+    plan: ReconcilePlan;
+  } & MoveEvidence
+): Promise<ReconcileExecutionResult> {
   const runId = randomUUID();
   const journalPath = path.join(input.journalRootPath, `${runId}.json`);
   const journal: ReconcileJournal = {
@@ -151,7 +181,7 @@ export async function executeReconcilePlan(input: {
       uuid: row.uuid
     });
     await writeJournal(journalPath, journal);
-    const entry = await executeMove(input.plan.externalRootPath, row, reserved);
+    const entry = await executeMove(input.plan.externalRootPath, row, reserved, input);
     journal.entries[index] = entry;
     await writeJournal(journalPath, journal);
     if (entry.outcome === 'failure') {
@@ -276,6 +306,24 @@ async function assertNoSymlinkInMovePath(externalRootPath: string, candidatePath
   }
 }
 
+/** A rename carries the whole included subtree. Reuse Setup's link, exclusion and marker checks. */
+async function assertSafeMoveSource(root: string, sourcePath: string, evidence: MoveEvidence): Promise<void> {
+  const source = await inspectSetupTarget({ externalRootPath: root, ignorePatterns: evidence.ignorePatterns ?? [], targetPath: sourcePath });
+  if (source.externalRootPath !== root) {
+    throw new Error('External root changed. Run reconcile again.');
+  }
+  evidence.observedMarkers?.(root, source.observedMarkers ?? []);
+  if (source.errors.length || source.skippedDirectories.length || source.targetIgnored) {
+    throw new Error(source.errors[0] ?? `Source folder is unchecked: ${source.skippedDirectories[0] ?? sourcePath}`);
+  }
+  if (source.ancestorMarkerPaths[0]) {
+    throw new Error(`Source is inside an existing bound folder: ${source.ancestorMarkerPaths[0]}`);
+  }
+  if (source.descendantMarkerPaths[0]) {
+    throw new Error(`Source contains a descendant bound folder: ${source.descendantMarkerPaths[0]}`);
+  }
+}
+
 async function assertTargetMissing(targetPath: string): Promise<void> {
   try {
     await access(targetPath);
@@ -290,7 +338,12 @@ async function assertTargetMissing(targetPath: string): Promise<void> {
   throw new Error(`Target path already exists: ${targetPath}`);
 }
 
-async function executeMove(externalRootPath: string, row: ReconcileMoveRow, reserved: ReadonlySet<string>): Promise<ReconcileJournalEntry> {
+async function executeMove(
+  externalRootPath: string,
+  row: ReconcileMoveRow,
+  reserved: ReadonlySet<string>,
+  evidence: MoveEvidence
+): Promise<ReconcileJournalEntry> {
   const entry: ReconcileJournalEntry = {
     completedAt: null,
     message: null,
@@ -305,12 +358,16 @@ async function executeMove(externalRootPath: string, row: ReconcileMoveRow, rese
   try {
     assertPathIsWithinRoot(externalRootPath, row.sourcePath);
     assertPathIsWithinRoot(externalRootPath, row.targetPath);
+    await assertSafeMoveSource(externalRootPath, row.sourcePath, evidence);
     await assertNoSymlinkInMovePath(externalRootPath, row.sourcePath);
     await assertNoSymlinkInMovePath(externalRootPath, row.targetPath);
     await assertMarkerMatches(row.sourcePath, row.uuid, reserved);
     await assertNoDescendantMarker(row.targetPath);
     await assertTargetMissing(row.targetPath);
     await assertNoAncestorMarker(externalRootPath, row.targetPath);
+    if (evidence.configuredRoot && await resolveExternalRootPath(evidence.configuredRoot()) !== externalRootPath) {
+      throw new Error('External root changed. Run reconcile again.');
+    }
     await mkdir(path.dirname(row.targetPath), { recursive: true });
     await rename(row.sourcePath, row.targetPath);
     await assertMarkerMatches(row.targetPath, row.uuid, reserved);

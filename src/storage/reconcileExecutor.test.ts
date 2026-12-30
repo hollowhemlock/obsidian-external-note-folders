@@ -2,6 +2,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile
@@ -216,6 +217,56 @@ describe('reconcile executor', () => {
     await expect(readFile(markerPath(sourcePath, SECOND_UUID), 'utf8')).resolves.toContain(SECOND_UUID);
   });
 
+  it.each(['ancestor', 'descendant'])('leaves a source in place when an %s marker arrives after confirmation', async (position) => {
+    const rootPath = await createTempRoot(tempDirectories);
+    const sourcePath = path.join(rootPath, 'Archive', 'Alpha');
+    const targetPath = path.join(rootPath, 'Alpha');
+    const plan = buildPlan(rootPath, [
+      { currentExternalFolder: 'Archive/Alpha', kind: 'move', notePath: 'Alpha.md', sourcePath, targetExternalFolder: 'Alpha', targetPath, uuid: FIRST_UUID },
+      { kind: 'unavailable', notePath: 'Beta.md', targetExternalFolder: 'Beta', uuid: SECOND_UUID }
+    ]);
+    await writeMarker(sourcePath, FIRST_UUID);
+    const late = position === 'ancestor' ? path.dirname(sourcePath) : path.join(sourcePath, 'Work', 'Nested');
+    await writeMarker(late, SECOND_UUID);
+    const observed: string[] = [];
+    const result = await executeReconcilePlan({
+      journalRootPath: path.join(rootPath, 'journal'),
+      observedMarkers: (root, markers) => {
+        expect(root).toBe(rootPath);
+        observed.push(...markers.map((marker) => marker.uuid));
+      },
+      plan
+    });
+    expect(result.succeeded).toBe(false);
+    expect(result.journal.entries[0]?.message).toContain(markerPath(late, SECOND_UUID));
+    expect(observed).toContain(SECOND_UUID);
+    await expect(readFile(markerPath(sourcePath, FIRST_UUID), 'utf8')).resolves.toContain(FIRST_UUID);
+    await expect(readFile(markerPath(late, SECOND_UUID), 'utf8')).resolves.toContain(SECOND_UUID);
+  });
+
+  it('stops if the configured root changes during the final source check', async () => {
+    const root = await createTempRoot(tempDirectories);
+    const other = await createTempRoot(tempDirectories);
+    const sourcePath = path.join(root, 'Old');
+    const targetPath = path.join(root, 'Alpha');
+    await writeMarker(sourcePath, FIRST_UUID);
+    let configured = root;
+    const result = await executeReconcilePlan({
+      configuredRoot: () => configured,
+      journalRootPath: path.join(root, 'journal'),
+      observedMarkers: () => {
+        configured = other;
+      },
+      plan: buildPlan(root, [
+        { currentExternalFolder: 'Old', kind: 'move', notePath: 'Alpha.md', sourcePath, targetExternalFolder: 'Alpha', targetPath, uuid: FIRST_UUID }
+      ])
+    });
+    expect(result.succeeded).toBe(false);
+    expect(result.journal.entries[0]?.message).toContain('External root changed');
+    expect(await readFile(markerPath(sourcePath, FIRST_UUID), 'utf8')).toContain(FIRST_UUID);
+    await expect(readFile(markerPath(targetPath, FIRST_UUID))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('fails closed when source legacy and UUID-named markers conflict', async () => {
     const rootPath = await createTempRoot(tempDirectories);
     const sourcePath = path.join(rootPath, 'Old Alpha');
@@ -327,7 +378,7 @@ function buildPlan(rootPath: string, rows: ReconcilePlan['rows']): ReconcilePlan
 }
 
 async function createTempRoot(tempDirectories: string[]): Promise<string> {
-  const directoryPath = await mkdtemp(path.join(os.tmpdir(), 'external-note-folders-'));
+  const directoryPath = await realpath(await mkdtemp(path.join(os.tmpdir(), 'external-note-folders-')));
   tempDirectories.push(directoryPath);
   return directoryPath;
 }

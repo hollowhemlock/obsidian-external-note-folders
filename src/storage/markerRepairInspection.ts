@@ -57,7 +57,7 @@ export async function inspectMarkerRepair(
   signal?: AbortSignal
 ): Promise<{ inspection: SetupTargetInspection; knownMatches: string[] }> {
   const root = await resolveExternalRootPath(context.externalRootPath);
-  if (identity(root) !== identity(context.externalRootPath)) {
+  if (root !== context.externalRootPath) {
     throw new Error('External root changed. Preview again.');
   }
   assertPathIsWithinRoot(root, context.targetPath);

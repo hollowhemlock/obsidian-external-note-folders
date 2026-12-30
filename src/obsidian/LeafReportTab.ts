@@ -1,5 +1,7 @@
 import type { WorkspaceLeaf } from 'obsidian';
 
+// eslint-disable-next-line import-x/no-nodejs-modules -- Rebase a scanned folder onto its resolved desktop root.
+import path from 'node:path';
 import {
   ItemView,
   TFile
@@ -14,13 +16,17 @@ import type {
   ExternalScanActivity,
   ExternalScanCoordinator
 } from './ExternalScanCoordinator.ts';
+import type { NavigationOwner } from './navigationOwner.ts';
 
 import { runAuditSteps } from '../auditScheduler.ts';
 import { buildAuditExportSummary } from '../core/auditExportSummary.ts';
 import { buildAuditTableSteps } from '../core/auditReport.ts';
 import { folderStatusTable } from '../core/folderStatusCsv.ts';
 import { buildLeafReportSteps } from '../core/leafReport.ts';
-import { deriveExternalFolderPath } from '../core/pathPolicy.ts';
+import {
+  assertPathIsWithinRoot,
+  deriveExternalFolderPath
+} from '../core/pathPolicy.ts';
 import { inspectAdoption } from '../storage/adoptionInspection.ts';
 import {
   assertAuditRoots,
@@ -28,6 +34,7 @@ import {
 } from '../storage/auditPaths.ts';
 import { scanAdoptionAudit } from '../storage/auditScan.ts';
 import { writeAuditReports } from '../storage/auditWriter.ts';
+import { resolveExternalRootPath } from '../storage/boundExternalFolder.ts';
 import { AuditSession } from '../ui/auditSession.ts';
 import {
   AUDIT_CSV_NAMES,
@@ -40,6 +47,7 @@ export interface LeafReportTabOptions {
   adopt?: (folder: string, knownMarkerPaths: string[]) => void;
   createMissingMarker?: (notePath: string, folderPath: string, knownFolders: string[]) => Promise<void>;
   externalRoot: () => string;
+  inspectBinding?: (root: string, folder: string, notes: NavigationOwner[]) => Promise<void>;
   mutationState: () => AuditMutationState;
   observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
   openTemplateSettings?: () => void;
@@ -54,6 +62,7 @@ export interface LeafReportTabOptions {
 
 export class LeafReportTab extends ItemView {
   private destination = '';
+  private readonly inspectionRoots = new WeakMap<AuditSnapshot, string>();
   private report: LeafReportView | undefined;
   private retryButton: HTMLButtonElement | undefined;
   private retryChange: undefined | VerifiedBindingChange;
@@ -162,6 +171,15 @@ export class LeafReportTab extends ItemView {
         externalRoot: this.options.externalRoot(),
         vaultRoot: (this.app.vault.adapter as { getBasePath?: () => string }).getBasePath?.() ?? ''
       },
+      inspectBinding: async (folder, notes) => {
+        const snapshot = this.session?.snapshot;
+        const root = snapshot && this.inspectionRoots.get(snapshot);
+        if (!snapshot || !root || !this.options.inspectBinding) {
+          throw new Error('Refresh external folder status to inspect this binding.');
+        }
+        assertPathIsWithinRoot(snapshot.externalRoot, folder);
+        await this.options.inspectBinding(root, path.resolve(root, path.relative(snapshot.externalRoot, folder)), notes);
+      },
       openFolder: async (folderPath) => {
         await openExistingAuditFolder(folderPath);
       },
@@ -203,15 +221,22 @@ export class LeafReportTab extends ItemView {
         };
         return this.options.scans.run(
           control.statusScanMode === 'unfiltered' ? 'Unfiltered external folder status' : 'External folder status',
-          async (scan) =>
-            scanAdoptionAudit(vaultRoot, externalRoot, {
+          async (scan) => {
+            // Keep the configured spelling for the report and pin the resolved root for later launches.
+            const root = this.options.inspectBinding ? await resolveExternalRootPath(externalRoot) : undefined;
+            const snapshot = await scanAdoptionAudit(vaultRoot, externalRoot, {
               ...options,
               onProgress: (counts): void => {
                 scan.onProgress(counts);
                 control.onProgress?.(counts);
               },
               signal: scan.signal
-            }),
+            });
+            if (root) {
+              this.inspectionRoots.set(snapshot, root);
+            }
+            return snapshot;
+          },
           { cancellable: true, ...(control.signal ? { signal: control.signal } : {}) }
         );
       },

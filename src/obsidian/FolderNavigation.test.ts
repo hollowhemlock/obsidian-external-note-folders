@@ -36,6 +36,7 @@ import { scanExternalRoot } from '../storage/scanExternalRoot.ts';
 import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
 import { FolderLocations } from './FolderLocations.ts';
 import { FolderNavigation } from './FolderNavigation.ts';
+import { MarkerRepairController } from './MarkerRepairController.ts';
 import { NavigationUi } from './NavigationUi.ts';
 
 vi.mock('obsidian', async (original) => ({
@@ -229,7 +230,7 @@ describe('Open external folder', () => {
     const inspect = vi.mocked(inspectNavigationFolder).mockReturnValueOnce(pending.promise);
     const opening = f.nav.open(owner);
     await vi.waitFor(() => {
-      expect(inspect).toHaveBeenCalledWith(f.root, stale);
+      expect(inspect).toHaveBeenCalledWith(f.root, stale, expect.any(Function));
     });
     await rm(path.join(folder, `${uuid}.exnf`));
     await f.mark('Alpha', other);
@@ -301,6 +302,29 @@ describe('Open external folder', () => {
     expect(kind === 'search' ? f.ask : f.compare).toHaveBeenCalledOnce();
     expect(f.scan).not.toHaveBeenCalled();
     expect(f.host.open).not.toHaveBeenCalled();
+  });
+  it('rechecks the displayed Status owners, root and all markers before inspecting a shared copy', async () => {
+    const f = await fixture(owner);
+    const second = 'Alpha/Alpha.md';
+    f.notes.set(second, note(other));
+    const folder = await f.mark('Shared');
+    await f.mark('Shared', other);
+    const notes = [{ notePath: owner, uuid }, { notePath: second, uuid: other }];
+    await f.nav.inspectBinding(f.root, folder, notes);
+    expect(f.host.open.mock.calls).toEqual([[folder]]);
+    await f.mark('');
+    await expect(f.nav.inspectBinding(f.root, f.root, [notes[0]!])).rejects.toThrow('Marker changed');
+    await expect(f.nav.inspectBinding(path.join(f.root, 'Other'), folder, notes)).rejects.toThrow('changed');
+    f.notes.set(second, 'no identity');
+    await expect(f.nav.inspectBinding(f.root, folder, notes)).rejects.toThrow('changed');
+    f.notes.set(second, note(other));
+    await rm(path.join(folder, `${other}.exnf`));
+    await expect(f.nav.inspectBinding(f.root, folder, notes)).rejects.toThrow('Marker changed');
+    await writeFile(path.join(folder, '.exnf'), other);
+    await expect(f.nav.inspectBinding(f.root, folder, [notes[0]!])).rejects.toThrow('Legacy marker');
+    expect(f.host.open).toHaveBeenCalledOnce();
+    expect(f.scan).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
   });
   it('pairs competing notes with their own folders, never remembers a choice', async () => {
     const f = await fixture();
@@ -634,6 +658,83 @@ describe('Open external folder', () => {
       expect(f.write).not.toHaveBeenCalled();
     }
   );
+  it.each(['superseded search', 'legacy conflict'])('retains Open evidence from a %s for repair after a restart and exclusion', async (scenario) => {
+    const f = await fixture(owner);
+    const directory = scenario === 'superseded search' ? 'Archive' : 'Alpha';
+    const existing = await f.mark(directory, other);
+    if (scenario === 'superseded search') {
+      const result = await scanExternalRoot(f.root);
+      const pending = Promise.withResolvers<typeof result>();
+      f.scan.mockReturnValueOnce(pending.promise);
+      f.settings.automaticFolderSearch = true;
+      const opening = f.nav.open(owner);
+      await vi.waitFor(() => {
+        expect(f.progress).toHaveBeenCalledOnce();
+      });
+      f.notes.set(owner, 'no identity');
+      pending.resolve(result);
+      await expect(opening).rejects.toThrow('changed');
+    } else {
+      await writeFile(path.join(existing, '.exnf'), uuid);
+      await f.nav.open(owner);
+      expect(f.ask.mock.calls[0]![0].unchecked.join(' ')).toContain(other);
+      expect(f.scan).not.toHaveBeenCalled();
+    }
+    expect(f.host.open).not.toHaveBeenCalled();
+    const targetPath = path.join(f.root, 'Beta');
+    await mkdir(targetPath);
+    Object.assign(f.settings, { externalRootIgnorePatterns: [`${directory}/`] });
+    f.notes.set('Beta.md', note(other));
+    const locations = new FolderLocations(f.app);
+    const repair = new MarkerRepairController(f.app, {
+      assertNoPending: vi.fn(),
+      changed: vi.fn(),
+      journalRoot: (): string => path.join(f.root, 'journals'),
+      knownFolders: (id, root, target): string[] => locations.knownForWrite(root, id, target),
+      mutate: async (operation): Promise<void> => operation(),
+      openFolder: f.host.open,
+      refresh: vi.fn(),
+      sequence: (): number => 0,
+      settings: f.host.settings
+    });
+    const plan = await repair.check({
+      externalRootPath: f.root,
+      ignorePatterns: f.settings.externalRootIgnorePatterns,
+      knownFolders: [],
+      notePath: 'Beta.md',
+      targetPath,
+      templatePatterns: [],
+      uuid: other
+    });
+    expect(plan.knownMatches).toEqual([existing]);
+    await expect(repair.execute(plan)).rejects.toThrow(existing);
+    expect(await readdir(targetPath)).toEqual([]);
+    expect(f.write).not.toHaveBeenCalled();
+  });
+  it.each(['unbound', 'expected', 'cached'])('retains valid UUIDs beside malformed evidence on %s inspection', async (where) => {
+    const f = await fixture(owner);
+    const folder = await f.mark(where === 'cached' ? 'Archive' : 'Alpha', other);
+    await writeFile(path.join(folder, '.exnf'), 'invalid');
+    if (where === 'cached') {
+      f.host.locations.checked(f.root, uuid, folder, true);
+    }
+    if (where === 'unbound') {
+      f.notes.set(owner, 'no identity');
+      await expect(f.nav.open(owner)).rejects.toThrow('Cannot verify');
+    } else {
+      await f.nav.open(owner);
+      expect(f.ask).toHaveBeenCalledOnce();
+    }
+    const valid = await f.mark('Beta', other);
+    f.notes.set('Beta.md', note(other));
+    f.host.active.mockReturnValue('Beta.md');
+    await f.nav.open('Beta.md');
+    expect(f.host.open).not.toHaveBeenCalled();
+    const rows = f.compare.mock.calls[0]![2];
+    expect(rows.find((row) => row.text.includes(`Unchecked: ${folder}`))?.actions).toEqual([]);
+    await rows.find((row) => row.text === valid)!.actions[0]!.run();
+    expect(f.host.open.mock.calls).toEqual([[valid]]);
+  });
   it('retains unchecked cached evidence when a filtered search finds no verified copies', async () => {
     const f = await fixture(owner);
     const folder = await f.mark('Backup/Alpha');
