@@ -63,10 +63,12 @@ export interface WriteExpectedMarkerIfUnmarkedResult {
 export interface WriteMarkerToExistingUnmarkedFolderInput {
   externalRootPath: string;
   folderPath: string;
+  selectedDirectoryId?: string;
   uuid: string;
 }
 
 interface FolderMarkerInspection {
+  hasMarkerEvidence: boolean;
   malformedMarker: { markerPath: string; message: string } | null;
   markerConflict: { markerPath: string; message: string } | null;
   uuids: string[];
@@ -74,9 +76,18 @@ interface FolderMarkerInspection {
 
 type MarkerObserver = (folder: string, uuids: string[]) => void;
 
+export async function assertDirectoryUnchanged(folder: string, expectedId: string | undefined): Promise<void> {
+  if (expectedId !== undefined && await navigationDirectoryId(folder) !== expectedId) {
+    throw new Error('The selected directory changed. Preview again.');
+  }
+}
+
 export async function assertExpectedMarkerMatches(input: ExpectedExternalFolderInput): Promise<void> {
   const inspection = await inspectExpectedExternalFolder(input);
-  if (inspection.kind !== 'bound' && inspection.kind !== 'bound-with-additional-markers') {
+  if (inspection.kind === 'bound-with-additional-markers') {
+    throw new Error(`Expected external folder contains additional marker UUID(s): ${inspection.additionalMarkerUuids.join(', ')}`);
+  }
+  if (inspection.kind !== 'bound') {
     if (inspection.kind === 'unmarked') {
       throw new Error(`Expected external folder marker is missing: ${inspection.folderPath}`);
     }
@@ -241,6 +252,7 @@ export async function inspectFolderMarkers(
   options.observed?.(folderPath, uuids);
   const legacyMarkerConflict = findLegacyMarkerConflict(parsedMarkers);
   return {
+    hasMarkerEvidence: entries.some((entry) => entry.name.toLowerCase().endsWith('.exnf')),
     malformedMarker,
     markerConflict: legacyMarkerConflict
       ? {
@@ -340,12 +352,10 @@ export async function sameDirectory(folder: string, target: string): Promise<boo
 }
 
 export async function writeExpectedMarkerIfMissingOrMatching(
-  input: { selectedDirectoryId?: string } & ExpectedExternalFolderInput
+  input: { beforeWrite?: () => void; selectedDirectoryId?: string } & ExpectedExternalFolderInput
 ): Promise<WriteExpectedMarkerIfUnmarkedResult> {
   const inspection = await inspectExpectedExternalFolder(input);
-  if (input.selectedDirectoryId !== undefined && await navigationDirectoryId(inspection.folderPath) !== input.selectedDirectoryId) {
-    throw new Error('The selected directory changed. Preview again.');
-  }
+  await assertDirectoryUnchanged(inspection.folderPath, input.selectedDirectoryId);
   if (inspection.kind === 'bound') {
     return {
       folderPath: inspection.folderPath,
@@ -361,6 +371,7 @@ export async function writeExpectedMarkerIfMissingOrMatching(
     throwExpectedInspectionError(inspection);
   }
 
+  input.beforeWrite?.();
   await writeNewMarkerFile(buildMarkerPath(inspection.folderPath, input.uuid), input.uuid);
   return {
     folderPath: inspection.folderPath,
@@ -407,6 +418,7 @@ export async function writeMarkerToExistingUnmarkedFolder(
     throw new Error(`External folder is already marked: ${folderPath}`);
   }
 
+  await assertDirectoryUnchanged(folderPath, input.selectedDirectoryId);
   await writeNewMarkerFile(buildMarkerPath(folderPath, input.uuid), input.uuid);
   return {
     folderPath,

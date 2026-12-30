@@ -26,6 +26,8 @@ export interface AdoptionNoteChoice {
 export interface GroupAdoptionPlan {
   aliases: null | string[];
   descendants: string[];
+  /** Physical directory selected at preview. Older journals contain only the path. */
+  directoryId?: string;
   expectedFolder: string;
   externalRoot: string;
   folderPath: string;

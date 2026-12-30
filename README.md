@@ -35,6 +35,11 @@ expected path. Resume checks the marker written by this operation and stops
 if another copy appears. After adoption, the status and identity columns update
 automatically so you can continue to the next folder without refreshing.
 
+Open recovery, Setup, Status and bulk adoption remember which directory you
+approved. If a different directory takes its place at the same path, review
+the new folder before binding it. Setup and bulk adoption check the marker
+before writing the note and verify both identities before reporting success.
+
 If an identified note's expected folder has lost its marker, use **Create missing
 marker**. Review the existing UUID and proposed marker path, then confirm
 **Create marker**. The selected and expected paths must identify the same
@@ -45,10 +50,11 @@ interrupted, choose **Review pending operation** before trying another change.
 Path-drift moves retain stricter checks: incomplete scan coverage can disable a
 move even when the note and local marker match. The scoped adoption and missing-marker
 repair policies do not authorize moving an existing binding. Reconcile checks
-the source folder, its ancestors and included descendants at confirmation
-and again before each rename. A nested binding that appeared after preview
-blocks that move. Both repair directions and resumed operations recheck
-remembered copies even when a marker has become unreadable.
+both paths, their ancestors and included descendants at confirmation and
+before each rename. It checks vault ownership and remembered copies again
+for each move. If ownership changes, EXNF skips that move and can continue
+with other folders. A note-only move requires its existing marker even on
+resume. Use **Create missing marker** separately if that marker is missing.
 
 For details, see [the command reference](#commands),
 [External folder status](#external-folder-status), and

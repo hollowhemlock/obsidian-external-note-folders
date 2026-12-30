@@ -1,8 +1,4 @@
-import {
-  lstat,
-  readdir,
-  readFile
-} from 'node:fs/promises';
+import { lstat } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { MarkerRepairContext } from '../core/markerRepair.ts';
@@ -12,15 +8,12 @@ import type { GitIgnoreRepository } from './gitStatusIgnore.ts';
 import { buildExternalRootIgnoreMatcher } from '../core/externalRootIgnore.ts';
 import { pathsOverlap } from '../core/groupAdoption.ts';
 import {
-  classifyExnfMarkerFileName,
-  parseLegacyExnfMarkerFile
-} from '../core/marker.ts';
-import {
   assertPathIsWithinRoot,
   normalizePathForIdentity as identity
 } from '../core/pathPolicy.ts';
 import {
   assertSelectedDirectory,
+  inspectFolderMarkers,
   navigationDirectoryId,
   resolveExternalRootPath,
   sameDirectory
@@ -28,35 +21,52 @@ import {
 import { GitStatusIgnore } from './gitStatusIgnore.ts';
 import { inspectSetupTarget } from './setupTarget.ts';
 
+export type ObserveMarkers = (root: string, markers: readonly ObservedMarker[]) => void;
+
+interface ObservedMarker {
+  folderPath: string;
+  uuid: string;
+}
+
 /** Recheck positive observations even if a filtered inspection omitted the folder. */
 export async function findKnownMarkerConflicts(
   root: string,
   target: string,
   uuid: string,
   folders: readonly string[],
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  observedMarkers?: ObserveMarkers
 ): Promise<string[]> {
   const conflicts: string[] = [];
-  for (const folder of [...new Set(folders)].sort()) {
-    signal?.throwIfAborted();
-    if (folder === target) {
-      continue;
-    }
-    const overlaps = identity(folder) === identity(root) || pathsOverlap(folder, target);
-    if (await knownMarkerMatches(root, folder, overlaps ? undefined : uuid)) {
-      // Normalized spelling cannot prove that two physical directories are aliases.
-      if (identity(folder) === identity(target) && await sameDirectory(folder, target)) {
+  const observed: ObservedMarker[] = [];
+  try {
+    for (const folder of [...new Set(folders)].sort()) {
+      signal?.throwIfAborted();
+      if (folder === target) {
         continue;
       }
-      conflicts.push(folder);
+      const overlaps = identity(folder) === identity(root) || pathsOverlap(folder, target);
+      if (await knownMarkerMatches(root, folder, overlaps ? undefined : uuid, observed)) {
+        // Normalized spelling cannot prove that two physical directories are aliases.
+        if (identity(folder) === identity(target) && await sameDirectory(folder, target)) {
+          continue;
+        }
+        conflicts.push(folder);
+      }
+    }
+    signal?.throwIfAborted();
+    return conflicts;
+  } finally {
+    if (!signal?.aborted && observed.length) {
+      observedMarkers?.(root, observed);
     }
   }
-  return conflicts;
 }
 
 export async function inspectMarkerRepair(
   context: MarkerRepairContext,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  observedMarkers?: ObserveMarkers
 ): Promise<{ directoryId: string | undefined; inspection: SetupTargetInspection; knownMatches: string[] }> {
   const root = await resolveExternalRootPath(context.externalRootPath);
   if (root !== context.externalRootPath) {
@@ -69,6 +79,7 @@ export async function inspectMarkerRepair(
   }
   const git = new GitStatusIgnore(signal);
   const repositories = new Map<string, GitIgnoreRepository | null>();
+  let observed: ObservedMarker[] = [];
   try {
     repositories.set(root, await git.initialize(root));
     const inspection = await inspectSetupTarget({
@@ -99,16 +110,22 @@ export async function inspectMarkerRepair(
         return null;
       }
     });
+    observed = inspection.observedMarkers ?? [];
     let directoryId: string | undefined;
     if (inspection.targetKind === 'directory') {
       await assertSelectedDirectory(root, context.targetPath, inspection.targetPath);
       directoryId = await navigationDirectoryId(inspection.targetPath);
     }
-    const knownMatches = await findKnownMarkerConflicts(root, context.targetPath, context.uuid, context.knownFolders, signal);
+    const knownMatches = await findKnownMarkerConflicts(root, context.targetPath, context.uuid, context.knownFolders, signal, (_root, markers) => {
+      observed = observed.concat(markers);
+    });
     await git.finish();
     return { directoryId, inspection, knownMatches };
   } finally {
     git.dispose();
+    if (!signal?.aborted && observed.length) {
+      observedMarkers?.(root, observed);
+    }
   }
 }
 
@@ -116,7 +133,7 @@ function isMissing(error: unknown): boolean {
   return !!error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT';
 }
 
-async function knownMarkerMatches(root: string, folder: string, uuid: string | undefined): Promise<boolean> {
+async function knownMarkerMatches(root: string, folder: string, uuid: string | undefined, observed: ObservedMarker[]): Promise<boolean> {
   if (folder !== root) {
     assertPathIsWithinRoot(root, folder);
   }
@@ -129,36 +146,18 @@ async function knownMarkerMatches(root: string, folder: string, uuid: string | u
         throw new Error(`Known binding path is unsafe: ${current}`);
       }
     }
-    let matches = false;
-    for (const entry of await readdir(folder, { withFileTypes: true })) {
-      if (uuid === undefined && entry.name.toLowerCase().endsWith('.exnf')) {
-        // Any marker evidence on an overlapping path blocks a nested binding.
-        return true;
-      }
-      let marker;
-      try {
-        marker = classifyExnfMarkerFileName(entry.name);
-      } catch (error: unknown) {
-        throw new Error(`Known marker cannot be checked: ${path.join(folder, entry.name)}`, { cause: error });
-      }
-      if (marker.kind === 'not-marker') {
-        continue;
-      }
-      if (!entry.isFile()) {
-        throw new Error(`Known marker cannot be checked: ${path.join(folder, entry.name)}`);
-      }
-      if (marker.kind === 'uuid-named') {
-        matches ||= marker.uuid === uuid;
-      } else {
-        const content = await readFile(path.join(folder, entry.name), 'utf8');
-        try {
-          matches ||= parseLegacyExnfMarkerFile(entry.name, content).uuid === uuid;
-        } catch (error: unknown) {
-          throw new Error(`Known marker cannot be checked: ${path.join(folder, entry.name)}`, { cause: error });
-        }
-      }
+    const markers = await inspectFolderMarkers(folder, { rejectNonFileMarkers: true });
+    for (const id of markers.uuids) {
+      observed.push({ folderPath: folder, uuid: id });
     }
-    return matches;
+    if (uuid === undefined) {
+      // Any marker evidence on an overlapping path blocks a nested binding.
+      return markers.hasMarkerEvidence;
+    }
+    if (markers.malformedMarker) {
+      throw new Error(`Known marker cannot be checked: ${markers.malformedMarker.markerPath}`);
+    }
+    return markers.uuids.includes(uuid);
   } catch (error: unknown) {
     if (isMissing(error)) {
       try {

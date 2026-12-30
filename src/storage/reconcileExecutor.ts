@@ -1,9 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
-  access,
   lstat,
   mkdir,
-  readdir,
   rename,
   writeFile
 } from 'node:fs/promises';
@@ -13,9 +11,9 @@ import type {
   ReconcileMoveRow,
   ReconcilePlan
 } from '../core/reconcilePlan.ts';
+import type { ObserveMarkers } from './markerRepairInspection.ts';
 
 import { buildExternalRootIgnoreMatcher } from '../core/externalRootIgnore.ts';
-import { classifyExnfMarkerFileName } from '../core/marker.ts';
 import { assertPathIsWithinRoot } from '../core/pathPolicy.ts';
 import { blockReconcileLocations } from '../core/reconcilePlan.ts';
 import {
@@ -55,18 +53,20 @@ export interface ReconcileJournalEntry {
 }
 
 interface MoveEvidence {
+  checkMove?: (row: ReconcileMoveRow, markers: readonly string[]) => Promise<void>;
   configuredRoot?: () => string;
   ignorePatterns?: readonly string[];
-  observedMarkers?: (root: string, markers: readonly { folderPath: string; uuid: string }[]) => void;
+  observedMarkers?: ObserveMarkers;
+  onSkippedMove?: (row: ReconcileMoveRow, message: string) => void;
 }
 
-/** Recheck remembered copies and overlaps. At confirmation, refresh every movable source before indexing conflicts. */
+/** Recheck remembered copies and overlaps. At confirmation, inspect both paths before indexing conflicts. */
 export async function checkReconcileLocations(
   plan: ReconcilePlan,
   locations: {
     indexedForWrites: (root: string) => (uuid: string, path: string) => string[];
     known: (root: string, uuid: string) => string[];
-    observedMarkers: NonNullable<MoveEvidence['observedMarkers']>;
+    observedMarkers: ObserveMarkers;
   },
   ignorePatterns: readonly string[],
   currentOwners: Iterable<string>,
@@ -79,6 +79,12 @@ export async function checkReconcileLocations(
   const matcher = buildExternalRootIgnoreMatcher(root, ignorePatterns);
   const blockers = new Map<string, string>();
   const observed: { folderPath: string; uuid: string }[] = [];
+  const evidence: MoveEvidence = {
+    ignorePatterns,
+    observedMarkers: (_root, markers) => {
+      observed.push(...markers);
+    }
+  };
   for (const row of plan.rows) {
     if (row.kind !== 'move') {
       continue;
@@ -87,20 +93,17 @@ export async function checkReconcileLocations(
       blockers.set(row.uuid, 'External exclusions are invalid or now exclude the source or destination. Run reconcile again.');
     } else if (stage === 'confirmation') {
       try {
-        await assertSafeMoveSource(root, row.sourcePath, {
-          ignorePatterns,
-          observedMarkers: (_root, markers) => {
-            observed.push(...markers);
-          }
-        });
+        await assertSafeMovePath(root, row.sourcePath, 'Source', evidence);
+        await assertSafeMovePath(root, row.targetPath, 'Target', evidence);
       } catch (error: unknown) {
-        blockers.set(row.uuid, `Could not verify the source folder: ${String(error)}`);
+        blockers.set(row.uuid, `Could not verify the move: ${String(error)}`);
       }
     }
   }
-  // One source can contain a newly synced copy of another row's UUID, even an earlier row.
+  // Either path can contain a newly synced copy of another row's UUID, even an earlier row.
   locations.observedMarkers(root, observed);
   const known = locations.indexedForWrites(root);
+  const report = locations.observedMarkers.bind(locations);
   const reserved = reservedUuids(plan, currentOwners);
   const shared = new Set<string>();
   const seen = new Set<string>();
@@ -122,8 +125,8 @@ export async function checkReconcileLocations(
         await assertNoSymlinkInMovePath(root, sourcePath);
         await assertMarkerMatches(root, sourcePath, uuid, reserved, locations);
       }
-      const conflicts = await findKnownMarkerConflicts(root, sourcePath, uuid, known(uuid, sourcePath));
-      conflicts.push(...await findKnownMarkerConflicts(root, targetPath, uuid, known('', targetPath)));
+      const conflicts = await findKnownMarkerConflicts(root, sourcePath, uuid, known(uuid, sourcePath), undefined, report);
+      conflicts.push(...await findKnownMarkerConflicts(root, targetPath, uuid, known('', targetPath), undefined, report));
       if (conflicts.length) {
         blockers.set(uuid, `Known marker locations conflict with this move: ${conflicts.join(', ')}.`);
       }
@@ -177,6 +180,11 @@ export async function executeReconcilePlan(
     });
     await writeJournal(journalPath, journal);
     const entry = await executeMove(input.plan.externalRootPath, row, reserved, input);
+    if (!entry) {
+      // A stale row was skipped before attempting a move.
+      journal.entries.pop();
+      continue;
+    }
     journal.entries[index] = entry;
     await writeJournal(journalPath, journal);
     if (entry.outcome === 'failure') {
@@ -224,37 +232,6 @@ async function assertMarkerMatches(
   throw new Error(`Expected marker UUID ${uuid} was not found in ${folderPath}.${detail}`);
 }
 
-async function assertNoAncestorMarker(externalRootPath: string, targetPath: string): Promise<void> {
-  const relativePath = path.relative(externalRootPath, targetPath);
-  const segments = relativePath.split(path.sep).filter((segment) => segment.length > 0);
-  let currentPath = externalRootPath;
-
-  for (const segment of segments.slice(0, -1)) {
-    currentPath = path.join(currentPath, segment);
-    if (await folderHasMarkerFile(currentPath)) {
-      throw new Error(`Target parent is inside an existing bound folder: ${currentPath}`);
-    }
-  }
-}
-
-async function assertNoDescendantMarker(targetPath: string): Promise<void> {
-  try {
-    await access(targetPath);
-  } catch (error: unknown) {
-    if (isMissingFileError(error)) {
-      return;
-    }
-
-    throw error;
-  }
-
-  await visitDescendantFolders(targetPath, async (folderPath) => {
-    if (await folderHasMarkerFile(folderPath)) {
-      throw new Error(`Target folder contains a descendant bound folder: ${folderPath}`);
-    }
-  });
-}
-
 async function assertNoSymlinkInMovePath(externalRootPath: string, candidatePath: string): Promise<void> {
   const relativePath = path.relative(externalRootPath, candidatePath);
   const segments = relativePath.split(path.sep).filter((segment) => segment.length > 0);
@@ -273,36 +250,26 @@ async function assertNoSymlinkInMovePath(externalRootPath: string, candidatePath
   }
 }
 
-/** A rename carries the whole included subtree. Reuse Setup's link, exclusion and marker checks. */
-async function assertSafeMoveSource(root: string, sourcePath: string, evidence: MoveEvidence): Promise<void> {
-  const source = await inspectSetupTarget({ externalRootPath: root, ignorePatterns: evidence.ignorePatterns ?? [], targetPath: sourcePath });
-  if (source.externalRootPath !== root) {
+/** Reuse Setup's strict marker and link checks on both sides of a rename. */
+async function assertSafeMovePath(root: string, folder: string, side: 'Source' | 'Target', evidence: MoveEvidence): Promise<string[]> {
+  const inspection = await inspectSetupTarget({ externalRootPath: root, ignorePatterns: evidence.ignorePatterns ?? [], targetPath: folder });
+  if (inspection.externalRootPath !== root) {
     throw new Error('External root changed. Run reconcile again.');
   }
-  evidence.observedMarkers?.(root, source.observedMarkers ?? []);
-  if (source.errors.length || source.skippedDirectories.length || source.targetIgnored) {
-    throw new Error(source.errors[0] ?? `Source folder is unchecked: ${source.skippedDirectories[0] ?? sourcePath}`);
+  evidence.observedMarkers?.(root, inspection.observedMarkers ?? []);
+  if (inspection.errors.length || inspection.skippedDirectories.length || inspection.targetIgnored) {
+    throw new Error(inspection.errors[0] ?? `${side} folder is unchecked: ${inspection.skippedDirectories[0] ?? folder}`);
   }
-  if (source.ancestorMarkerPaths[0]) {
-    throw new Error(`Source is inside an existing bound folder: ${source.ancestorMarkerPaths[0]}`);
+  if (inspection.ancestorMarkerPaths[0]) {
+    throw new Error(`${side} is inside an existing bound folder: ${inspection.ancestorMarkerPaths[0]}`);
   }
-  if (source.descendantMarkerPaths[0]) {
-    throw new Error(`Source contains a descendant bound folder: ${source.descendantMarkerPaths[0]}`);
+  if (inspection.descendantMarkerPaths[0]) {
+    throw new Error(`${side} contains a descendant bound folder: ${inspection.descendantMarkerPaths[0]}`);
   }
-}
-
-async function assertTargetMissing(targetPath: string): Promise<void> {
-  try {
-    await access(targetPath);
-  } catch (error: unknown) {
-    if (isMissingFileError(error)) {
-      return;
-    }
-
-    throw error;
+  if (side === 'Target' && inspection.targetKind !== 'missing') {
+    throw new Error(`Target path already exists: ${folder}`);
   }
-
-  throw new Error(`Target path already exists: ${targetPath}`);
+  return inspection.targetMarkerUuids;
 }
 
 async function executeMove(
@@ -310,7 +277,7 @@ async function executeMove(
   row: ReconcileMoveRow,
   reserved: ReadonlySet<string>,
   evidence: MoveEvidence
-): Promise<ReconcileJournalEntry> {
+): Promise<null | ReconcileJournalEntry> {
   const entry: ReconcileJournalEntry = {
     completedAt: null,
     message: null,
@@ -325,17 +292,27 @@ async function executeMove(
   try {
     assertPathIsWithinRoot(externalRootPath, row.sourcePath);
     assertPathIsWithinRoot(externalRootPath, row.targetPath);
-    await assertSafeMoveSource(externalRootPath, row.sourcePath, evidence);
+    const markers = await assertSafeMovePath(externalRootPath, row.sourcePath, 'Source', evidence);
+    // Only a stale approval can skip a row. Filesystem failures still stop the run.
+    try {
+      await evidence.checkMove?.(row, markers);
+    } catch (error: unknown) {
+      if (!evidence.onSkippedMove) {
+        throw error;
+      }
+      evidence.onSkippedMove(row, error instanceof Error ? error.message : String(error));
+      return null;
+    }
     await assertNoSymlinkInMovePath(externalRootPath, row.sourcePath);
-    await assertNoSymlinkInMovePath(externalRootPath, row.targetPath);
+    await assertSafeMovePath(externalRootPath, row.targetPath, 'Target', evidence);
     await assertMarkerMatches(externalRootPath, row.sourcePath, row.uuid, reserved, evidence);
-    await assertNoDescendantMarker(row.targetPath);
-    await assertTargetMissing(row.targetPath);
-    await assertNoAncestorMarker(externalRootPath, row.targetPath);
     if (evidence.configuredRoot && await resolveExternalRootPath(evidence.configuredRoot()) !== externalRootPath) {
       throw new Error('External root changed. Run reconcile again.');
     }
     await mkdir(path.dirname(row.targetPath), { recursive: true });
+    if (await tryLstat(row.targetPath)) {
+      throw new Error(`Target path already exists: ${row.targetPath}`);
+    }
     await rename(row.sourcePath, row.targetPath);
     await assertMarkerMatches(externalRootPath, row.targetPath, row.uuid, reserved, evidence);
     entry.outcome = 'success';
@@ -346,35 +323,6 @@ async function executeMove(
   }
 
   return entry;
-}
-
-async function folderHasMarkerFile(folderPath: string): Promise<boolean> {
-  let entries;
-  try {
-    entries = await readdir(folderPath, { withFileTypes: true });
-  } catch (error: unknown) {
-    if (isMissingFileError(error)) {
-      return false;
-    }
-
-    throw error;
-  }
-
-  for (const entry of entries) {
-    if (!entry.isFile()) {
-      continue;
-    }
-
-    try {
-      if (classifyExnfMarkerFileName(entry.name).kind !== 'not-marker') {
-        return true;
-      }
-    } catch {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 function isMissingFileError(error: unknown): boolean {
@@ -406,29 +354,6 @@ async function tryLstat(targetPath: string): Promise<Awaited<ReturnType<typeof l
     }
 
     throw error;
-  }
-}
-
-async function visitDescendantFolders(folderPath: string, visitor: (folderPath: string) => Promise<void>): Promise<void> {
-  let childEntries;
-  try {
-    childEntries = await readdir(folderPath, { withFileTypes: true });
-  } catch (error: unknown) {
-    if (isMissingFileError(error)) {
-      return;
-    }
-
-    throw error;
-  }
-
-  for (const childEntry of childEntries) {
-    if (!childEntry.isDirectory()) {
-      continue;
-    }
-
-    const childPath = path.join(folderPath, childEntry.name);
-    await visitor(childPath);
-    await visitDescendantFolders(childPath, visitor);
   }
 }
 

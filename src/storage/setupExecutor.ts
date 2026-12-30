@@ -41,6 +41,7 @@ export interface SetupJournal {
   action: 'confirm-marker-restore' | 'confirm-unmarked-adoption' | 'create-missing-marker' | 'create-new';
   adoptionSourceContent?: string;
   completedAt: null | string;
+  directoryId?: string;
   externalRootPath: string;
   inspectionPolicy?: AdoptionInspectionPolicy;
   kind: 'external-folder-setup';
@@ -78,6 +79,7 @@ export async function executeSetupPlan(input: {
   const runId = randomUUID();
   const journalPath = path.join(input.journalRootPath, `${runId}.json`);
   const journal: SetupJournal = {
+    ...(input.plan.action === 'confirm-unmarked-adoption' && input.plan.directoryId ? { directoryId: input.plan.directoryId } : {}),
     ...('inspectionPolicy' in input.plan
       ? {
         adoptionSourceContent: input.plan.adoptionSourceContent,
@@ -163,10 +165,11 @@ export async function updateSetupAdoptionJournal(journalPath: string, plan: Setu
     || journal.action !== 'confirm-unmarked-adoption' || journal.uuid !== plan.uuid || journal.notePath !== plan.notePath
     || journal.targetPath !== plan.targetPath || journal.externalRootPath !== plan.externalRootPath
     || journal.adoptionSourceContent !== plan.adoptionSourceContent
+    || (journal.directoryId !== undefined && journal.directoryId !== plan.directoryId)
   ) {
     throw new Error('Pending adoption identity or context changed.');
   }
-  await writeJournal(journalPath, { ...journal, inspectionPolicy: plan.inspectionPolicy });
+  await writeJournal(journalPath, { ...journal, ...(plan.directoryId ? { directoryId: plan.directoryId } : {}), inspectionPolicy: plan.inspectionPolicy });
 }
 
 function initialStage(action: SetupJournal['action']): SetupJournalStage {
@@ -188,6 +191,7 @@ function isMissingError(error: unknown): boolean {
 function isSetupJournal(input: unknown): input is SetupJournal {
   return typeof input === 'object'
     && input !== null
+    && (!('directoryId' in input) || (typeof input.directoryId === 'string' && !!input.directoryId))
     && (!('inspectionPolicy' in input) || (isAdoptionInspectionPolicy(input.inspectionPolicy)
       && 'action' in input && input.action === 'confirm-unmarked-adoption'
       && 'adoptionSourceContent' in input && typeof input.adoptionSourceContent === 'string'))

@@ -59,6 +59,62 @@ describe('reconcile location checks', () => {
     await Promise.all(roots.splice(0).map(async (root) => rm(root, { force: true, recursive: true })));
   });
 
+  it.each(['newly observed copy', 'changed owner', 'duplicate owner', 'newly owned marker'])(
+    'skips only the stale move after preflight (ADR-0022, %s)',
+    async (change) => {
+      const notes = new Map([['Alpha.md', alpha], ['Beta.md', beta]]);
+      const { commands, root } = await prepareMoves(roots, notes);
+      await commands.runReconcileCommand();
+      const plan = preview.mock.calls[0]![0];
+      expect(plan.rows.map((row) => row.kind)).toEqual(['move', 'move']);
+
+      // A concurrent status scan can publish a copy outside reconcile's coverage after confirmation.
+      if (change === 'newly observed copy') {
+        const backup = path.join(root, 'Backup', 'Alpha');
+        await mkdir(backup, { recursive: true });
+        await writeFile(path.join(backup, `${alpha}.exnf`), '');
+      } else if (change === 'newly owned marker') {
+        await writeFile(path.join(root, 'Archive', 'Alpha', `${third}.exnf`), '');
+      }
+      const scan = await scanExternalRoot(root);
+      commands.withProgressModal = async <T>(title: string, _description: string, operation: () => Promise<T>): Promise<T> => {
+        const result = await operation();
+        if (title === 'Reconcile preflight') {
+          if (change === 'newly observed copy') {
+            commands.locations.observed(scan);
+          } else if (change === 'duplicate owner') {
+            notes.set('Unrelated.md', alpha);
+          } else if (change === 'newly owned marker') {
+            notes.set('Gamma.md', third);
+          } else {
+            notes.set('Alpha.md', third);
+          }
+        }
+        return result;
+      };
+
+      await commands.runReconcileExecuteCommand(plan);
+      expect((await readdir(path.join(root, 'Archive', 'Alpha'))).sort()).toEqual([
+        `${alpha}.exnf`,
+        ...change === 'newly owned marker' ? [`${third}.exnf`] : []
+      ]);
+      await expect(readdir(path.join(root, 'Alpha'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await readdir(path.join(root, 'Beta'))).toEqual([`${beta}.exnf`]);
+    }
+  );
+
+  it('keeps the source intact when a destination ancestor has a marker-shaped directory (ADR-0022)', async () => {
+    const notes = new Map([['Beta.md', beta], ['Projects/Alpha.md', alpha]]);
+    const { commands, root } = await prepareMoves(roots, notes);
+    const parent = path.join(root, 'Projects');
+    await mkdir(path.join(parent, `${third}.exnf`), { recursive: true });
+    await commands.runReconcileCommand();
+    await commands.runReconcileExecuteCommand(preview.mock.calls[0]![0]);
+    expect(await readdir(parent)).toEqual([`${third}.exnf`]);
+    expect(await readdir(path.join(root, 'Archive', 'Alpha'))).toEqual([`${alpha}.exnf`]);
+    expect(await readdir(path.join(root, 'Beta'))).toEqual([`${beta}.exnf`]);
+  });
+
   it('retains every moved marker after restart so a later repair cannot duplicate an orphan (ADR-0025)', async () => {
     const notes = new Map([['Alpha.md', alpha], ['Beta.md', beta]]);
     const { commands, plugin, root } = await prepareMoves(roots, notes);

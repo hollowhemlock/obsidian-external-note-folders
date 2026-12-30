@@ -29,6 +29,7 @@ import { buildLeafReport } from '../core/leafReport.ts';
 import { scanAdoptionAudit } from '../storage/auditScan.ts';
 import { writeExpectedMarkerIfMissingOrMatching } from '../storage/boundExternalFolder.ts';
 import { listIncompleteSetupJournals } from '../storage/setupExecutor.ts';
+import { FolderLocations } from './FolderLocations.ts';
 import { MarkerRepairController } from './MarkerRepairController.ts';
 import { readMarkerRepairNotes } from './markerRepairVault.ts';
 
@@ -155,6 +156,15 @@ async function fixture(): Promise<Fixture> {
     vault
   };
 }
+function trackLocations(f: Fixture): FolderLocations {
+  const locations = new FolderLocations(f.app);
+  f.host.knownFolders = (id, root, target): string[] => locations.knownForWrite(root, id, target);
+  f.host.observedMarkers = (root, markers): void => {
+    locations.observedMarkers(root, markers);
+  };
+  return locations;
+}
+
 describe('shared marker repair service', () => {
   it('checks the supporting note again immediately before creating the marker', async () => {
     const f = await fixture();
@@ -202,6 +212,44 @@ describe('shared marker repair service', () => {
     expect((await f.controller.check(f.context)).errors).toEqual([]);
     await writeFile(path.join(other, '.exnf'), uuid);
     expect((await f.controller.check(f.context)).knownMatches).toEqual([other]);
+  });
+  // R2 → R3: a known off-path marker must prevent a second binding, even across commands.
+  it('remembers additional identities found while rechecking a known copy for another note', async () => {
+    const f = await fixture();
+    const locations = trackLocations(f);
+    const archive = path.join(f.external, 'Archive');
+    const beta = path.join(f.external, 'Beta');
+    const betaUuid = '223e4567-e89b-42d3-a456-426614174000';
+    await mkdir(archive);
+    await mkdir(beta);
+    await writeFile(path.join(archive, `${uuid}.exnf`), '');
+    locations.checked(f.external, uuid, archive, true);
+    await writeFile(path.join(archive, `${betaUuid}.exnf`), '');
+    await writeFile(path.join(f.vault, 'Beta.md'), `---\nexnf: ${betaUuid}\n---\n`);
+
+    expect((await f.controller.check(f.context)).knownMatches).toEqual([archive]);
+    const plan = await f.controller.check({ ...f.context, notePath: 'Beta.md', targetPath: beta, uuid: betaUuid });
+    expect(plan.knownMatches).toEqual([archive]);
+    await expect(f.controller.execute(plan)).rejects.toThrow(archive);
+    expect(await readdir(beta)).toEqual([]);
+  });
+  it('stops marker creation when Status reports a copy during final validation', async () => {
+    const f = await fixture();
+    const locations = trackLocations(f);
+    const archive = path.join(f.external, 'Archive');
+    await mkdir(archive);
+    await writeFile(path.join(archive, `${uuid}.exnf`), '');
+    const plan = await f.controller.check(f.context);
+    expect(plan.errors).toEqual([]);
+    const scan = await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'filtered' });
+    const validate = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      locations.observed(scan.external);
+    });
+
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow(archive);
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+    expect(await readFile(path.join(f.vault, f.context.notePath), 'utf8')).toBe(f.content);
   });
   it('offers inspection only for verified copies and checks again on click', async () => {
     const f = await fixture();

@@ -305,9 +305,13 @@ describe('reconcile executor', () => {
     const targetPath = path.join(rootPath, 'Projects', 'Alpha');
     await writeMarker(sourcePath, FIRST_UUID);
     await writeMarker(path.join(rootPath, 'Projects'), SECOND_UUID);
+    const observed: { folderPath: string; uuid: string }[] = [];
 
     const result = await executeReconcilePlan({
       journalRootPath: path.join(rootPath, 'journal'),
+      observedMarkers: (_root, markers) => {
+        observed.push(...markers);
+      },
       plan: buildPlan(rootPath, [
         {
           currentExternalFolder: 'Old Alpha',
@@ -324,6 +328,7 @@ describe('reconcile executor', () => {
     expect(result.succeeded).toBe(false);
     const entry = result.journal.entries[0];
     expect(entry?.message).toContain('inside an existing bound folder');
+    expect(observed).toContainEqual({ folderPath: path.dirname(targetPath), uuid: SECOND_UUID });
     expect(entry).toEqual(expect.objectContaining({
       outcome: 'failure',
       uuid: FIRST_UUID

@@ -3,9 +3,33 @@ import type { App } from 'obsidian';
 import type { VaultScanResult } from '../core/verify.ts';
 
 import { getExnfFrontmatterValue } from '../core/frontmatter.ts';
+import { overlappingNotePaths } from '../core/identifiedNoteTargets.ts';
 import { registerUuidBinding } from '../core/scanResult.ts';
 import { buildTemplateExclusionMatcher } from '../core/templateExclusions.ts';
 import { readMarkerRepairNote } from './markerRepairVault.ts';
+
+/** Check each proposed binding path, including notes added while reading the vault. */
+export async function assertLiveBindingPaths(
+  app: App,
+  paths: () => string[],
+  notePaths: readonly string[],
+  root: string
+): Promise<void> {
+  function candidates(): string[] {
+    const current = paths().filter((file) => !notePaths.includes(file));
+    return [...new Set(notePaths.flatMap((source) => overlappingNotePaths(source, current, root)))].sort();
+  }
+  const before = candidates();
+  for (const candidate of before) {
+    const note = await readMarkerRepairNote(app, candidate);
+    if (note.identity.kind !== 'missing') {
+      throw new Error(`Review the overlapping binding in ${candidate}.`);
+    }
+  }
+  if (JSON.stringify(before) !== JSON.stringify(candidates())) {
+    throw new Error('Overlapping vault paths changed. Review the notes and try again.');
+  }
+}
 
 /** Read the eligible paths selected by the command. Cache misses cannot establish absence for a write. */
 export async function readVaultBindings(

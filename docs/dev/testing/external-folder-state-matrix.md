@@ -197,6 +197,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V0 or V1 | No-op notice |
 | V2 with no competing or overlapping binding | Generate an unused vault UUID and write note frontmatter only. No external scan. |
 | V2 + enclosing or descendant V3 | Refuse assignment even when metadata is uncached or the root is unset. Ordinary unbound children remain eligible. |
+| A parent appears while Assign reads a child | Recheck the related paths before assignment and refuse the stale selection without scanning the external root. |
 | V3 | Reports existing identity; does not rewrite |
 | V4/V5/V6 | Blocks invalid frontmatter |
 | V7/V8 anywhere in vault | Existing duplicate identities do not cause a newly generated UUID collision; retry generation if necessary |
@@ -210,6 +211,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V11 | Block setup and assignment. Offer shortcuts to both notes. |
 | V2 + T0 | Journal first, create target exclusively, write empty marker, write frontmatter, complete journal, then open |
 | V2 + T2/T3 | Apply targeted ancestor/subtree checks, require confirmation, then journal/adopt/open |
+| A replacement occupies the approved unmarked path | Require a new preview before writing a marker. |
+| The imported marker changes during the last vault read on resume | Keep the frontmatter step pending and leave the note unchanged. |
 | V2 + T28 | Block until the deeper exact candidate is handled |
 | V2 + T5/T4/T6 with one identity | Complete root scan, disclose ignored count, require confirmation, restore that UUID, then open |
 | V2 + R27/R28 | Block restoration because external uniqueness is not proven |
@@ -249,6 +252,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | Expected path occupied by a file or too long | Allow search and manual inspection of verified copies. Keep writes blocked. |
 | R3 + G7 | Show unchecked copies and allow explicit inspection of verified copies only. |
 | V7/V8 or T23/T24 during recovery | Block writes to the affected destination. Check the actual candidate path and fresh vault ownership. |
+| An exact-name candidate is replaced at the same path | Refuse adoption and leave the replacement unopened and unmarked. |
 | V3 + T2/T3 + R0 | Modal offers write marker/adopt expected |
 | V3 + T2/T3 + R2 | Open the verified off-path UUID location |
 | V3 + T8/T9/T10/T13 + R0 | Block expected path and explain the issue |
@@ -314,6 +318,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V2 + duplicate derived target V11 | Blocked duplicate-note-target |
 | Unfiltered Status sees a marker later hidden by exclusions | Recheck it in preview and confirmation. Block only conflicting adoption rows before journaling. |
 | A marker path is a directory, a link is included, or the physical folder differs from the derived target | Reject the unsafe row in preview and preflight. Keep safe siblings eligible and repeat the checks before writes. |
+| A different directory now occupies a previewed path | Refresh the bulk plan before starting a journal. Verify the selected directory again on execution and resume. |
+| The marker changes while reading ownership or saving the note | Stop before the note write when detectable. Verify both identities before marking the row complete. |
 | V2 + duplicate matching external directories via case/Unicode | Blocked duplicate-target-directory |
 | V3 | Existing valid identity summarized; not adoptable |
 | V4/V5/V6 or unreadable YAML | Reserve the branch and warn. Keep unrelated exact matches adoptable. |
@@ -343,6 +349,8 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | Another binding shares or overlaps a source | Protect both branches even if one row is already blocked. |
 | A move carries an additional UUID with no vault owner yet | Remember every verified marker at the destination. After restart and note sync, a repair cannot create another copy. |
 | A remembered copy is excluded, unchecked or discovered after preview | Recheck it before moving. Skip only affected moves on conflict or uncertainty. |
+| A scan publishes a copy, the owner changes or a second owner appears after confirmation | Verify current ownership and known locations per move. Leave the affected source in place and continue with independent moves. |
+| A destination ancestor contains a directory named like a marker | Reject that row with the same strict marker checks as Setup. |
 | V3 renamed or assigned a different UUID after preview | Skip the stale move. Never promote a previously blocked row without a fresh preview. |
 | V3 + T2/T3 + R2 | `conflict`: `target-unmarked-occupied` |
 | V3 + T8/T9/T10 + R2 | `conflict`: target already bound or malformed |
@@ -467,6 +475,8 @@ now reflected in the coverage ledger.
 | Git policy or omission scope changes after preview | Re-preview required; tracked markers remain conflicts | Controller regressions |
 | Setup, adoption or repair followed by a note rename | Retain the verified folder and block a second marker in the new location | Setup command regressions |
 | Rejected scoped preview reveals another copy | Recheck the observed marker on subsequent repairs | Setup and group controller regressions |
+| Checking a known copy reveals a second UUID | Remember both UUIDs so repair of the second note cannot create a duplicate. | Marker repair controller |
+| Status reports a new location during final validation | Require a new review before writing the marker. | Status and marker repair controller |
 | Normalized spelling matches a known folder | Verify physical identity before treating it as the target | Marker repair controller |
 | Status selects a different Unicode spelling or the directory is replaced after preview | Require the selected and derived paths to identify the same directory through the final write | Status and marker repair controller |
 | Root marker, unrelated nested marker or copy removed before inspection | Only a freshly verified copy of this UUID below the root can launch | Marker repair controller |
@@ -510,6 +520,9 @@ now reflected in the coverage ledger.
 | Deferred refresh with changed roots or exclusions | Keep the report stale and require manual refresh | Session |
 | Known marker becomes malformed before adoption or either repair direction | Reject the affected preview, confirmation or resume until the marker can be checked again. | Controller and storage |
 | Move blocked before rename | Allow resume after the conflict clears. Require inspection if rename was attempted. | Controller |
+| The selected directory is replaced after preview or before resume | Leave the replacement untouched for both new and existing note UUIDs. | Group adoption controller |
+| A marker disappears before resuming a note-only move | Leave the note in place. Never recreate the marker as part of the move. | Group adoption controller |
+| A child gains an identity while aliases are saved | Recheck both branches before renaming in either note layout. | Group adoption controller |
 | Completed journal with failed presentation | No repeated mutation; read-only targeted retry | Controller/session |
 | Zero, one, multiple, blocked or unreadable suggestions | Local reads only; sole suitable candidate can preselect; ambiguity requires choice | Dialog/controller/rendered |
 | Preview cancellation and shared work | No writes; settle cancelled work; do not reuse completed authority | Preview/state tests |

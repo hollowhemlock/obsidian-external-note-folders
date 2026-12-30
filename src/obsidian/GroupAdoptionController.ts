@@ -16,6 +16,7 @@ import type {
   GroupAdoptionPlan,
   NoteLayout
 } from '../core/groupAdoption.ts';
+import type { ReconcileMoveRow } from '../core/reconcilePlan.ts';
 import type { VerifiedBindingChange } from '../core/verifiedBindingChange.ts';
 import type { NoteResult } from '../storage/auditScan.ts';
 import type { GroupAdoptionJournal } from '../storage/groupAdoptionJournal.ts';
@@ -51,6 +52,8 @@ import { AdoptionNoteCache } from '../storage/adoptionNoteCache.ts';
 import { assertAuditRoots } from '../storage/auditPaths.ts';
 import { scanAdoptionAudit } from '../storage/auditScan.ts';
 import {
+  assertDirectoryUnchanged,
+  navigationDirectoryId,
   resolveExternalRootPath,
   writeMarkerToExistingUnmarkedFolder
 } from '../storage/boundExternalFolder.ts';
@@ -70,11 +73,13 @@ import { InflightPreviews } from '../ui/inflightPreviews.ts';
 import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
 import { GroupAdoptionModal } from './GroupAdoptionModal.ts';
 import { addNoteLayoutSelector } from './noteLayout.ts';
+import { assertLiveBindingPaths } from './scanVault.ts';
 
 export interface GroupAdoptionHost {
   assertNoKnownConflict?: (root: string, target: string, uuid?: string, selectedFolder?: string) => Promise<void>;
   assertNoPending?: (folder: string) => Promise<void>;
   changed: (folder: string, note: null | string) => void;
+  checkMove?: (row: ReconcileMoveRow, markers: readonly string[]) => Promise<void>;
   completed?: (change: VerifiedBindingChange) => Promise<void> | void;
   mutate: (operation: () => Promise<void>) => Promise<void>;
   observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
@@ -157,6 +162,8 @@ export class GroupAdoptionController {
       }
       this.assertTemplateScope(plan);
       await this.assertNoOverlappingAdoption([plan.folderPath, plan.expectedFolder]);
+      const { directoryId, ...confirmed } = plan;
+      await assertDirectoryUnchanged(plan.folderPath, directoryId);
       const checked = plan.inspectionPolicy
         ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths)
         : undefined;
@@ -184,7 +191,7 @@ export class GroupAdoptionController {
           snapshot,
           uuid: plan.uuid
         });
-      if (JSON.stringify(fresh) !== JSON.stringify(plan)) {
+      if (JSON.stringify(fresh) !== JSON.stringify(confirmed)) {
         throw new Error('Folder, settings, or note evidence changed. Preview again.');
       }
       await this.assertDestination(plan);
@@ -268,6 +275,7 @@ export class GroupAdoptionController {
   public async repair(folder: string, direction: 'external' | 'note'): Promise<void> {
     await this.host.assertNoPending?.(folder);
     const sequence = this.host.sequence();
+    const directoryId = direction === 'note' ? await navigationDirectoryId(folder) : undefined;
     const snapshot = await this.scan();
     const binding = repairBinding(snapshot, folder);
     const content = await this.readNote(binding.note);
@@ -312,6 +320,9 @@ export class GroupAdoptionController {
             this.host.settings().externalRootIgnorePatterns,
             layout.value === 'inside' ? 'inside' : 'beside'
           );
+          if (directoryId !== undefined) {
+            plan.directoryId = directoryId;
+          }
           await this.assertDestination(plan);
           if (revision !== request) {
             return;
@@ -404,6 +415,7 @@ export class GroupAdoptionController {
             throw new Error('Plugin unloaded before repair.');
           }
           const result = await executeReconcilePlan({
+            ...(this.host.checkMove ? { checkMove: this.host.checkMove } : {}),
             configuredRoot: () => this.host.settings().externalRootPath,
             currentOwners: current.vault.bindings.keys(),
             ignorePatterns: this.host.settings().externalRootIgnorePatterns,
@@ -589,12 +601,11 @@ export class GroupAdoptionController {
     if (!alreadyOccupied && plan.sourcePath !== plan.notePath && await this.app.vault.adapter.exists(plan.notePath)) {
       throw new Error(`Destination exists: ${plan.notePath}`);
     }
+    await assertDirectoryUnchanged(plan.folderPath, plan.directoryId);
   }
 
   private assertDistinctPaths(plan: GroupAdoptionPlan): void {
-    const patterns = buildTemplateExclusionMatcher(this.host.settings().templateExcludePatterns);
-    const paths = this.app.vault.getMarkdownFiles().map((file) => file.path).filter((file) => !patterns.ignoresRelativeFilePath(file));
-    assertDistinctBindingPaths(plan.notePath, plan.sourcePath, paths, plan.externalRoot);
+    assertDistinctBindingPaths(plan.notePath, plan.sourcePath, this.eligibleNotePaths(), plan.externalRoot);
   }
 
   private async assertNoOverlappingAdoption(targets: readonly string[], except?: string): Promise<void> {
@@ -676,6 +687,11 @@ export class GroupAdoptionController {
     }
   }
 
+  private eligibleNotePaths(): string[] {
+    const patterns = buildTemplateExclusionMatcher(this.host.settings().templateExcludePatterns);
+    return this.app.vault.getMarkdownFiles().map((file) => file.path).filter((file) => !patterns.ignoresRelativeFilePath(file));
+  }
+
   private async executeJournal(
     file: string,
     resume = true,
@@ -703,9 +719,14 @@ export class GroupAdoptionController {
             await this.checkKnownMarkers(plan);
           }
           this.assertTemplateScope(plan);
-          if (!await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid)) {
+          if (!await inspectSelectedMarker(plan)) {
             this.assertDistinctPaths(plan);
-            await writeMarkerToExistingUnmarkedFolder({ externalRootPath: plan.externalRoot, folderPath: plan.folderPath, uuid: plan.uuid });
+            await writeMarkerToExistingUnmarkedFolder({
+              externalRootPath: plan.externalRoot,
+              folderPath: plan.folderPath,
+              ...(plan.directoryId === undefined ? {} : { selectedDirectoryId: plan.directoryId }),
+              uuid: plan.uuid
+            });
           }
         },
         move: async (interrupted) => {
@@ -724,15 +745,16 @@ export class GroupAdoptionController {
           if (!plan.sourcePath || plan.sourcePath === plan.notePath) {
             return;
           }
-          if (!await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid)) {
-            throw new Error('Marker disappeared before the move.');
-          }
           const source = this.app.vault.getAbstractFileByPath(plan.sourcePath);
           if (!(source instanceof TFile) || await this.app.vault.read(source) !== journal.preparedContent) {
             throw new Error('Source note changed before relocation.');
           }
           await this.assertDestination(plan);
           await this.parents(plan.notePath);
+          await assertLiveBindingPaths(this.app, () => this.eligibleNotePaths(), [plan.sourcePath, plan.notePath], plan.externalRoot);
+          if (!await inspectSelectedMarker(plan)) {
+            throw new Error('Marker disappeared before the move.');
+          }
           this.assertDistinctPaths(plan);
           // eslint-disable-next-line require-atomic-updates -- The mutation lock gives this executor sole ownership until rename completes.
           journal.attempted = true;
@@ -745,7 +767,7 @@ export class GroupAdoptionController {
             await this.checkKnownMarkers(plan);
           }
           this.assertTemplateScope(plan);
-          if (!await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid)) {
+          if (!await inspectSelectedMarker(plan)) {
             throw new Error('Marker disappeared before the note write.');
           }
           const location = plan.sourcePath ?? plan.notePath;
@@ -791,7 +813,7 @@ export class GroupAdoptionController {
             throw new Error('Final note aliases changed.');
           }
           verified = await this.preflightResume(journal, [], undefined, control);
-          if (!await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid)) {
+          if (!await inspectSelectedMarker(plan)) {
             throw new Error('Marker is missing.');
           }
         }
@@ -837,6 +859,7 @@ export class GroupAdoptionController {
     const expected = deriveExternalFolderPath(notePath, this.externalRoot());
     await this.host.assertNoPending?.(expected);
     await this.assertNoOverlappingAdoption([folder, expected]);
+    const directoryId = await navigationDirectoryId(folder);
     const checked = identity.kind === 'missing' ? await this.scopedScan(folder, expected, knownMarkerPaths, signal) : undefined;
     const snapshot = checked?.snapshot ?? await this.scan(undefined, signal);
     const plan = buildGroupAdoptionPlan({
@@ -850,6 +873,7 @@ export class GroupAdoptionController {
       snapshot,
       uuid: generateUnusedCanonicalUuid(new Set([...snapshot.notes.map((note) => note.uuid), ...snapshot.markers.map((marker) => marker.uuid)]))
     });
+    plan.directoryId = directoryId;
     await this.assertDestination(plan);
     signal.throwIfAborted();
     return { content, plan };
@@ -914,8 +938,8 @@ export class GroupAdoptionController {
       : undefined;
     const evidence = checked?.snapshot ?? await this.scan(control);
     const scan = structuredClone(evidence);
-    if (plan.inspectionPolicy) {
-      await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid);
+    if (plan.inspectionPolicy || plan.repair) {
+      await inspectSelectedMarker(plan);
     }
     if (journal.sourceContent && getExnfFrontmatterValue(frontmatter(journal.sourceContent)).kind === 'valid' && scan.issues.some((issue) => issue.unchecked)) {
       throw new Error('Unchecked evidence prevents proving the existing UUID is unique.');
@@ -1050,6 +1074,15 @@ function frontmatter(content: string): Record<string, unknown> {
     throw new Error('Frontmatter must be a YAML mapping.');
   }
   return value as Record<string, unknown>;
+}
+
+async function inspectSelectedMarker(plan: GroupAdoptionPlan): Promise<boolean> {
+  const present = await inspectGroupMarker(plan.externalRoot, plan.folderPath, plan.uuid);
+  await assertDirectoryUnchanged(plan.folderPath, plan.directoryId);
+  if (!present && plan.repair) {
+    throw new Error('Marker missing. Moving a note requires its existing marker.');
+  }
+  return present;
 }
 
 function isPreparedNoteContent(current: string, journal: GroupAdoptionJournal): boolean {

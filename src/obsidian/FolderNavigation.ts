@@ -471,6 +471,19 @@ export class FolderNavigation {
       await this.present(select, matches);
       return;
     }
+    if (!plan.errors.length && !plan.activeMatches.length && select.owners.length === 1 && source === owner.notePath) {
+      for (const row of plan.candidateRows) {
+        if (row.markerStatus !== 'unmarked' || row.markerMessage || row.folderPath === plan.expectedFolderPath) {
+          continue;
+        }
+        try {
+          row.directoryId = await navigationDirectoryId(row.folderPath);
+        } catch (error: unknown) {
+          row.markerMessage = `Could not verify this directory: ${String(error)}`;
+        }
+      }
+      await this.validate(select);
+    }
     const review = (): void => {
       this.host.recover(plan, {
         ambiguous: select.owners.length > 1,

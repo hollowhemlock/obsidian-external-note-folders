@@ -95,9 +95,9 @@ Candidate matching is exact normalized basename equality only:
 
 - derive the expected folder basename from ADR-0015 path derivation
 - normalize Unicode to NFC
-- use ADR-0013 path identity for case sensitivity: compare according to the
-  configured external root's filesystem probe result, defaulting to
-  case-insensitive only when the probe is inconclusive
+- follow the platform defaults in ADR-0022. Windows and macOS comparisons
+  ignore case. Other platforms preserve case. The root-specific probe
+  described in ADR-0013 remains future work.
 - do not use fuzzy, suffix, tree-tail, or similarity matching
 
 ### Marker Format

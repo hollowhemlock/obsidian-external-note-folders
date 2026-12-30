@@ -45,6 +45,7 @@ export interface OpenRecoveryActiveMatchRow {
 }
 
 export interface OpenRecoveryCandidateRow {
+  directoryId?: string;
   externalFolder: string;
   folderPath: string;
   markerMessage: null | string;

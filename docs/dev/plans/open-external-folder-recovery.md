@@ -66,9 +66,9 @@ Candidate matching uses exact normalized basename equality:
 
 - derive the expected folder basename through the existing path derivation rule
 - normalize Unicode to NFC
-- compare according to ADR-0013 path identity, using the configured external
-  root's filesystem case-sensitivity probe and falling back to case-insensitive
-  only when the probe is inconclusive
+- follow the platform defaults described in ADR-0022. Compare without regard
+  to case on Windows and macOS and preserve case on other platforms. EXNF
+  does not probe the configured root for case sensitivity.
 - do not use fuzzy, suffix, tree-tail, or similarity matching
 
 [ADR-0026](../adr/0026-safe-partial-exact-adoption-with-external-root-ignore-patterns.md)

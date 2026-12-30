@@ -13,6 +13,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile
@@ -106,6 +107,7 @@ interface SetupCommands {
   buildSetupPlanForFile: (file: TFile) => Promise<SetupPlan>;
   checkScopedSetup: (notePath: string, journal?: SetupJournal) => Promise<SetupPlan>;
   getActiveMarkdownFile: () => null | TFile;
+  getAdoptionJournalRootPath: () => string;
   locations: FolderLocations;
   markerRepairs: () => MarkerRepairController;
   mutationSequence: number;
@@ -194,6 +196,28 @@ describe('setup command safety', () => {
     }
   );
 
+  it('stops Assign when a new parent appears while reading an ordinary child', async () => {
+    const f = await createFixture();
+    f.plugin.settings.externalRootPath = '';
+    f.file.path = 'Alpha/Research.md';
+    const child = new TFile();
+    child.path = 'Alpha/Research/Notes.md';
+    const vault = f.plugin.app.vault;
+    const files = vault.getMarkdownFiles.bind(vault);
+    vault.getMarkdownFiles = (): TFile[] => [...files(), child];
+    const read = vi.spyOn(vault.adapter, 'read').mockImplementationOnce(async () => {
+      f.addOwner('Alpha.md');
+      return 'ordinary child';
+    });
+    vi.spyOn(f.commands, 'getActiveMarkdownFile').mockReturnValue(f.file);
+
+    await f.commands.runAssignUuidCommand();
+
+    expect(read).toHaveBeenCalledWith(child.path);
+    expect(f.writeNote).not.toHaveBeenCalled();
+    expect(scanExternalRoot).not.toHaveBeenCalled();
+  });
+
   it('assigns a structural note with ordinary children and ignores unrelated notes', async () => {
     const f = await createFixture();
     f.addOwner('Alpha/Research.md');
@@ -205,6 +229,102 @@ describe('setup command safety', () => {
     expect(read).toHaveBeenCalledExactlyOnceWith('Alpha/Research.md');
     expect(f.writeNote).toHaveBeenCalledOnce();
     expect(scanExternalRoot).not.toHaveBeenCalled();
+  });
+
+  it('refuses a replacement directory at the same Open recovery candidate path', async () => {
+    const { candidate, f, modal } = await recoveryFixture();
+    await replaceDirectory(f, candidate.folderPath);
+    await expect(modal.onAdoptCandidate(candidate)).rejects.toThrow(/directory changed/iu);
+    expect(await readdir(candidate.folderPath)).toEqual(['unrelated.txt']);
+    expect(openExternalFolderInFileManager).not.toHaveBeenCalled();
+  });
+
+  it('refuses to set up a replacement directory after confirming unmarked adoption', async () => {
+    const f = await createFixture();
+    const plan = await f.commands.buildSetupPlanForFile(f.file);
+    expect(plan.action).toBe('confirm-unmarked-adoption');
+    await replaceDirectory(f, f.targetPath);
+    await f.commands.runSetupExecuteCommand(plan);
+    expect(await readdir(f.targetPath)).toEqual(['unrelated.txt']);
+    expect(f.writeNote).not.toHaveBeenCalled();
+  });
+
+  it('refreshes bulk adoption before journaling a replacement at the same path', async () => {
+    const f = await createFixture();
+    const { plan } = await f.commands.buildExactPathAdoptionAnalysis();
+    expect(plan.summary.adoptableLeafMatches).toBe(1);
+    await replaceDirectory(f, f.targetPath);
+
+    await f.commands.runAdoptionExecuteCommand(plan);
+
+    expect(adoption).toHaveBeenCalledOnce();
+    expect(await readdir(f.root)).not.toContain('.test-config');
+    expect(await readdir(f.targetPath)).toEqual(['unrelated.txt']);
+    expect(f.writeNote).not.toHaveBeenCalled();
+  });
+
+  it.each(['setup', 'bulk'])('stops %s if the marker changes during the final vault read', async (mode) => {
+    const f = await createFixture();
+    const { adapter } = f.plugin.app.vault;
+    const read = adapter.read.bind(adapter);
+    function swapMarkerDuringRead(uuid: string): void {
+      vi.spyOn(adapter, 'read').mockImplementationOnce(async (file) => {
+        await rename(path.join(f.targetPath, `${uuid}.exnf`), path.join(f.targetPath, `${OTHER_UUID}.exnf`));
+        return read(file);
+      });
+    }
+    if (mode === 'setup') {
+      const journal = await interruptBeforeNote(f, 'confirm-marker-restore');
+      const build = f.commands.buildSetupExecutionOperations.bind(f.commands);
+      vi.spyOn(f.commands, 'buildSetupExecutionOperations').mockImplementation(() => {
+        const operations = build();
+        return {
+          ...operations,
+          writeNoteUuid: async (pending): Promise<void> => {
+            swapMarkerDuringRead(pending.uuid);
+            await operations.writeNoteUuid(pending);
+          }
+        };
+      });
+      await f.commands.runSetupResumeCommand(journal);
+      expect((await readSetupJournal(journal.journalPath)).stage).toBe('frontmatter-write');
+    } else {
+      const { plan } = await f.commands.buildExactPathAdoptionAnalysis();
+      const build = f.commands.buildAdoptionExecutionOperations.bind(f.commands);
+      vi.spyOn(f.commands, 'buildAdoptionExecutionOperations').mockImplementation((...args) => {
+        const operations = build(...args);
+        return {
+          ...operations,
+          writeNoteUuid: async (row, uuid): Promise<void> => {
+            swapMarkerDuringRead(uuid);
+            await operations.writeNoteUuid(row, uuid);
+          }
+        };
+      });
+      await f.commands.runAdoptionExecuteCommand(plan);
+      const root = f.commands.getAdoptionJournalRootPath();
+      const [name] = await readdir(root);
+      expect((await readAdoptionJournal(path.join(root, name!))).entries[0]?.outcome).toBe('failure');
+    }
+    expect(await readdir(f.targetPath)).toEqual([`${OTHER_UUID}.exnf`]);
+    expect(f.writeNote).not.toHaveBeenCalled();
+    expect(f.frontmatter).toEqual({});
+  });
+
+  it('keeps bulk adoption pending if the marker changes while saving frontmatter', async () => {
+    const f = await createFixture();
+    const { plan } = await f.commands.buildExactPathAdoptionAnalysis();
+    f.writeNote.mockImplementationOnce(async (_note, update) => {
+      update(f.frontmatter);
+      await rename(path.join(f.targetPath, `${String(f.frontmatter['exnf'])}.exnf`), path.join(f.targetPath, `${OTHER_UUID}.exnf`));
+    });
+    await f.commands.runAdoptionExecuteCommand(plan);
+    const root = f.commands.getAdoptionJournalRootPath();
+    const [name] = await readdir(root);
+    const journal = await readAdoptionJournal(path.join(root, name!));
+    expect(journal.entries[0]).toMatchObject({ outcome: 'failure', stage: 'frontmatter-write', uuid: f.frontmatter['exnf'] });
+    expect(journal.completedAt).toBeNull();
+    expect(await readdir(f.targetPath)).toEqual([`${OTHER_UUID}.exnf`]);
   });
 
   it('checks the actual target again after reading the vault', async () => {
@@ -1117,6 +1237,12 @@ describe('setup command safety', () => {
     await mkdir(first);
     await mkdir(second, { recursive: true });
     return { first: await realpath(first), second: await realpath(second) };
+  }
+
+  async function replaceDirectory(f: SetupFixture, folder: string): Promise<void> {
+    await rename(folder, path.join(f.root, 'Previous'));
+    await mkdir(folder);
+    await writeFile(path.join(folder, 'unrelated.txt'), 'other');
   }
 
   async function recoveryFixture(): Promise<{

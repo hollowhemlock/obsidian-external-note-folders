@@ -24,6 +24,7 @@ export type SetupAction =
 export interface SetupPlan {
   action: SetupAction;
   adoptionSourceContent?: string;
+  directoryId?: string;
   errors: string[];
   externalRootPath: string;
   ignoredDirectoryCount: number;

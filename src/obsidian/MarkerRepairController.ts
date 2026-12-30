@@ -6,6 +6,7 @@ import type {
   MarkerRepairContext,
   MarkerRepairPlan
 } from '../core/markerRepair.ts';
+import type { ObserveMarkers } from '../storage/markerRepairInspection.ts';
 import type {
   SetupExecutionOperations,
   SetupJournal
@@ -45,7 +46,7 @@ export interface MarkerRepairHost {
   journalRoot: () => string;
   knownFolders: (uuid: string, root: string, target: string) => string[];
   mutate: (operation: () => Promise<void>) => Promise<void>;
-  observedMarkers?: (root: string, markers: readonly { folderPath: string; uuid: string }[]) => void;
+  observedMarkers?: ObserveMarkers;
   openFolder: (folder: string) => Promise<void>;
   refresh: () => Promise<void>;
   sequence: () => number;
@@ -64,9 +65,8 @@ export class MarkerRepairController {
     assertBindingNoteAllowed(context.notePath, this.host.settings().templateExcludePatterns);
     const current = await this.context(context.notePath, context.targetPath, context.uuid, context.knownFolders);
     const notes = await readMarkerRepairNotes(this.app, current.templatePatterns, signal);
-    const { directoryId, inspection, knownMatches } = await inspectMarkerRepair(current, signal);
+    const { directoryId, inspection, knownMatches } = await inspectMarkerRepair(current, signal, this.host.observedMarkers);
     signal?.throwIfAborted();
-    this.host.observedMarkers?.(inspection.externalRootPath, inspection.observedMarkers ?? []);
     if (mutationSequence !== this.host.sequence()) {
       throw new Error('Bindings changed during inspection. Preview again.');
     }
@@ -153,7 +153,7 @@ export class MarkerRepairController {
         }
       }
       for (const folder of plan.knownMatches) {
-        if (!await this.canInspect(plan, folder)) {
+        if (!await this.canInspect(plan, folder, abort.signal)) {
           continue;
         }
         abort.signal.throwIfAborted();
@@ -201,11 +201,11 @@ export class MarkerRepairController {
     }
   }
 
-  private async canInspect(plan: MarkerRepairPlan, folder: string): Promise<boolean> {
+  private async canInspect(plan: MarkerRepairPlan, folder: string, signal: AbortSignal): Promise<boolean> {
     if (folder === plan.externalRootPath || await resolveExternalRootPath(this.host.settings().externalRootPath) !== plan.externalRootPath) {
       return false;
     }
-    const current = await inspectNavigationFolder(plan.externalRootPath, folder);
+    const current = await inspectNavigationFolder(plan.externalRootPath, folder, this.markerObserver(plan.externalRootPath, signal));
     return current.uuids.includes(plan.uuid);
   }
 
@@ -227,8 +227,15 @@ export class MarkerRepairController {
     };
   }
 
+  private markerObserver(root: string, signal?: AbortSignal): (folderPath: string, uuids: string[]) => void {
+    return (folderPath, uuids) => {
+      signal?.throwIfAborted();
+      this.host.observedMarkers?.(root, uuids.map((uuid) => ({ folderPath, uuid })));
+    };
+  }
+
   private async openVerifiedCopy(plan: MarkerRepairPlan, folder: string, signal: AbortSignal): Promise<void> {
-    if (!await this.canInspect(plan, folder)) {
+    if (!await this.canInspect(plan, folder, signal)) {
       throw new Error('Folder or marker changed. Preview again.');
     }
     signal.throwIfAborted();
@@ -259,8 +266,19 @@ export class MarkerRepairController {
         if (!fresh.markerPresent) {
           try {
             await writeExpectedMarkerIfMissingOrMatching({
+              beforeWrite: () => {
+                signal?.throwIfAborted();
+                // Status can discover another copy during the final note and directory checks.
+                const checked = new Set(fresh.repairContext.knownFolders);
+                const known = this.host.knownFolders(plan.uuid, plan.externalRootPath, plan.targetPath);
+                const unchecked = known.find((folder) => folder !== plan.targetPath && !checked.has(folder));
+                if (unchecked) {
+                  throw new Error(`New marker location discovered: ${unchecked}. Preview again.`);
+                }
+              },
               externalRootPath: plan.externalRootPath,
               notePath: plan.notePath,
+              observed: this.markerObserver(plan.externalRootPath, signal),
               rejectNonFileMarkers: true,
               ...(plan.directoryId ? { selectedDirectoryId: plan.directoryId } : {}),
               selectedFolder: plan.targetPath,

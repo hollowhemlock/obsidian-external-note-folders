@@ -28,6 +28,7 @@ const RESIDUAL_SAMPLE_LIMIT = 5;
 const REPORT_SAMPLE_LIMIT = 5;
 
 export interface AdoptionAdoptRow {
+  directoryId?: string;
   externalFolder: string;
   folderPath: string;
   kind: 'adopt';
@@ -942,5 +943,5 @@ function sortRows(rows: AdoptionPlanRow[]): AdoptionPlanRow[] {
 }
 
 function toAdoptionRowIdentity(row: AdoptionAdoptRow): string {
-  return `${row.notePath}\0${row.folderPath}`;
+  return JSON.stringify([row.notePath, row.folderPath, row.directoryId]);
 }

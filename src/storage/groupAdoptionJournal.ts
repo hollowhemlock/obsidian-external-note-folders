@@ -184,6 +184,9 @@ function isGroupPlan(value: unknown): value is GroupAdoptionPlan {
   if ('inspectionPolicy' in value && !isAdoptionInspectionPolicy(value['inspectionPolicy'])) {
     return false;
   }
+  if ('directoryId' in value && (typeof value['directoryId'] !== 'string' || !value['directoryId'])) {
+    return false;
+  }
   for (const key of ['folderPath', 'vaultRoot', 'externalRoot', 'notePath', 'expectedFolder', 'uuid']) {
     if (typeof value[key] !== 'string') {
       return false;
