@@ -395,6 +395,28 @@ describe('audit tab session', () => {
     expect(session.failure?.affectedPath).toBe(snapshot.externalRoot);
   });
 
+  it('publishes observations only after cancellable report preparation finishes', async () => {
+    const { host, snapshot } = fixture();
+    const observed = vi.fn();
+    const session = new AuditSession({ ...host, observed });
+    const preparing = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    host.update.mockImplementationOnce(async () => {
+      preparing.resolve(undefined);
+      await release.promise;
+    });
+    const pending = session.refresh('unfiltered');
+    await preparing.promise;
+    session.cancel();
+    release.resolve(undefined);
+    await pending;
+    expect(observed).not.toHaveBeenCalled();
+    expect(session.snapshot).toBeUndefined();
+    expect(host.status).toHaveBeenLastCalledWith('Scan cancelled. No completed scan.', false);
+    await session.refresh('unfiltered');
+    expect(observed).toHaveBeenCalledExactlyOnceWith(snapshot);
+  });
+
   it('keeps positive evidence from a superseded rescan without publishing an obsolete report or cancelled evidence', async () => {
     const { host, snapshot, state } = fixture();
     const observed = vi.fn();

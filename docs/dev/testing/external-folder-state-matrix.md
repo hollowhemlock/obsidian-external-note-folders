@@ -226,10 +226,12 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | --- | --- |
 | V0 or V1 | Stop |
 | V2 + enclosing V3 | Verify and open the owner folder in either layout. Always explain a competing child directory. |
+| Inherited Open with routine notices disabled | Compare physical directories. Explain a distinct child even when its spelling normalizes to the opened path. |
 | V2 + no owner | Open a matching unmarked directory. An identified directory requires a choice of folder or verified owner. No search or binding. |
 | V2 + V12 | Compare notes and their UUID locations. A choice applies once. Block repairs. |
 | V3 + V15 | Recheck device-local hints. Ask before searching unless automatic search is enabled. |
 | Competing notes in Status | Offer only verified folders below the root. Recheck the original root, current owner and UUID on inspection. |
+| Competing owners point to one directory remembered for only one UUID | Pair all verified claims after checking the candidates. Open and Status recheck every displayed UUID on Inspect. |
 | Completed search with a changed owner, or valid markers beside a conflicting legacy marker | Keep positive UUID observations for later repairs. Reject stale actions. |
 | Resolved root changes to a Unicode-equivalent directory | Keep caches separate. Reject delayed actions and require a fresh plan before writing. |
 | Any broad scan active | Keep local navigation available. Report busy and require manual retry. A rejected command leaves the running scan valid. |
@@ -311,6 +313,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V2 target overlaps V3 note-derived target | Blocked identified-note topology conflict, even when the V3 marker is missing or drifted |
 | V2 + duplicate derived target V11 | Blocked duplicate-note-target |
 | Unfiltered Status sees a marker later hidden by exclusions | Recheck it in preview and confirmation. Block only conflicting adoption rows before journaling. |
+| A marker path is a directory, a link is included, or the physical folder differs from the derived target | Reject the unsafe row in preview and preflight. Keep safe siblings eligible and repeat the checks before writes. |
 | V2 + duplicate matching external directories via case/Unicode | Blocked duplicate-target-directory |
 | V3 | Existing valid identity summarized; not adoptable |
 | V4/V5/V6 or unreadable YAML | Reserve the branch and warn. Keep unrelated exact matches adoptable. |
@@ -338,6 +341,7 @@ Adoption/repair safeguards, forensic classifications, and CSV schemas are unchan
 | V3 + V2 or another V3 with the same destination | Classify affected moves as `competing-note-path`, including at confirmation. Keep other approved moves usable. |
 | A binding appears inside a source after preview | Check included descendants at confirmation and before rename. Keep unrelated moves eligible. |
 | Another binding shares or overlaps a source | Protect both branches even if one row is already blocked. |
+| A move carries an additional UUID with no vault owner yet | Remember every verified marker at the destination. After restart and note sync, a repair cannot create another copy. |
 | A remembered copy is excluded, unchecked or discovered after preview | Recheck it before moving. Skip only affected moves on conflict or uncertainty. |
 | V3 renamed or assigned a different UUID after preview | Skip the stale move. Never promote a previously blocked row without a fresh preview. |
 | V3 + T2/T3 + R2 | `conflict`: `target-unmarked-occupied` |
@@ -464,6 +468,7 @@ now reflected in the coverage ledger.
 | Setup, adoption or repair followed by a note rename | Retain the verified folder and block a second marker in the new location | Setup command regressions |
 | Rejected scoped preview reveals another copy | Recheck the observed marker on subsequent repairs | Setup and group controller regressions |
 | Normalized spelling matches a known folder | Verify physical identity before treating it as the target | Marker repair controller |
+| Status selects a different Unicode spelling or the directory is replaced after preview | Require the selected and derived paths to identify the same directory through the final write | Status and marker repair controller |
 | Root marker, unrelated nested marker or copy removed before inspection | Only a freshly verified copy of this UUID below the root can launch | Marker repair controller |
 | Matching marker appears concurrently | Verify and complete without rewriting | Controller regression |
 | Interruption immediately after marker creation | Pending operation survives restart; original identity required; resume verifies output | Controller and journal regressions |
@@ -499,6 +504,8 @@ now reflected in the coverage ledger.
 | Export dialog open during completion | Export uses one pinned revision; forensic exports use original scan | Session |
 | Duplicate, obsolete, disposed, or incompatible update | Do not republish or overwrite current report | Session |
 | Full scan overlapping adoption | Retain newer verified evidence and positive marker observations from completed scans. Discard cancelled work. | Session |
+| Cancel Status during report preparation | Keep previous evidence. Newly found locations remain unavailable to Open after restart. | Session, Status tab and Open |
+| Bind without moving to an ancestor or descendant of the expected path | Recognize only the operation's verified marker. A second copy discovered by Status blocks resume until cleared. | Group adoption and Status |
 | Verified adoption, then Open | Recheck the adopted path and compare any other verified copies without a rescan | Plugin |
 | Deferred refresh with changed roots or exclusions | Keep the report stale and require manual refresh | Session |
 | Known marker becomes malformed before adoption or either repair direction | Reject the affected preview, confirmation or resume until the marker can be checked again. | Controller and storage |

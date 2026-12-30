@@ -20,8 +20,10 @@ import {
   normalizePathForIdentity as identity
 } from '../core/pathPolicy.ts';
 import {
+  assertSelectedDirectory,
   navigationDirectoryId,
-  resolveExternalRootPath
+  resolveExternalRootPath,
+  sameDirectory
 } from './boundExternalFolder.ts';
 import { GitStatusIgnore } from './gitStatusIgnore.ts';
 import { inspectSetupTarget } from './setupTarget.ts';
@@ -55,7 +57,7 @@ export async function findKnownMarkerConflicts(
 export async function inspectMarkerRepair(
   context: MarkerRepairContext,
   signal?: AbortSignal
-): Promise<{ inspection: SetupTargetInspection; knownMatches: string[] }> {
+): Promise<{ directoryId: string | undefined; inspection: SetupTargetInspection; knownMatches: string[] }> {
   const root = await resolveExternalRootPath(context.externalRootPath);
   if (root !== context.externalRootPath) {
     throw new Error('External root changed. Preview again.');
@@ -97,9 +99,14 @@ export async function inspectMarkerRepair(
         return null;
       }
     });
+    let directoryId: string | undefined;
+    if (inspection.targetKind === 'directory') {
+      await assertSelectedDirectory(root, context.targetPath, inspection.targetPath);
+      directoryId = await navigationDirectoryId(inspection.targetPath);
+    }
     const knownMatches = await findKnownMarkerConflicts(root, context.targetPath, context.uuid, context.knownFolders, signal);
     await git.finish();
-    return { inspection, knownMatches };
+    return { directoryId, inspection, knownMatches };
   } finally {
     git.dispose();
   }
@@ -161,17 +168,6 @@ async function knownMarkerMatches(root: string, folder: string, uuid: string | u
           return false;
         }
       }
-    }
-    throw error;
-  }
-}
-
-async function sameDirectory(folder: string, target: string): Promise<boolean> {
-  try {
-    return await navigationDirectoryId(folder) === await navigationDirectoryId(target);
-  } catch (error: unknown) {
-    if (isMissing(error)) {
-      return false;
     }
     throw error;
   }

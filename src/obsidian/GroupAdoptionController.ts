@@ -33,7 +33,8 @@ import {
   buildGroupAdoptionPlan,
   confirmedNoteLayout,
   matchingNotePath,
-  noteMatchReason
+  noteMatchReason,
+  pathsOverlap
 } from '../core/groupAdoption.ts';
 import { assertDistinctBindingPaths } from '../core/notePathConflict.ts';
 import {
@@ -71,7 +72,7 @@ import { GroupAdoptionModal } from './GroupAdoptionModal.ts';
 import { addNoteLayoutSelector } from './noteLayout.ts';
 
 export interface GroupAdoptionHost {
-  assertNoKnownConflict?: (root: string, target: string, uuid?: string) => Promise<void>;
+  assertNoKnownConflict?: (root: string, target: string, uuid?: string, selectedFolder?: string) => Promise<void>;
   assertNoPending?: (folder: string) => Promise<void>;
   changed: (folder: string, note: null | string) => void;
   completed?: (change: VerifiedBindingChange) => Promise<void> | void;
@@ -415,11 +416,6 @@ export class GroupAdoptionController {
             plan: fresh
           });
           outcome.moved = result.succeeded;
-          for (const entry of result.journal.entries) {
-            if (entry.outcome === 'success') {
-              this.host.observedMarker?.(fresh.externalRootPath, entry.uuid, entry.targetPath);
-            }
-          }
           this.host.changed(folder, binding.note);
           status.setText(
             `${result.succeeded ? 'Move complete.' : 'Move stopped. Inspect source and destination before further action.'} Journal: ${result.journalPath}`
@@ -656,7 +652,10 @@ export class GroupAdoptionController {
     const folderPath = path.resolve(externalRoot, path.relative(plan.externalRoot, plan.folderPath));
     const expectedFolder = path.resolve(externalRoot, path.relative(plan.externalRoot, plan.expectedFolder));
     await this.host.assertNoKnownConflict?.(externalRoot, folderPath, plan.uuid);
-    if (folderPath !== expectedFolder) {
+    if (folderPath !== expectedFolder && pathsOverlap(folderPath, expectedFolder)) {
+      // One offset binding can reserve both paths. Its own marker is the only exception.
+      await this.host.assertNoKnownConflict?.(externalRoot, expectedFolder, plan.uuid, folderPath);
+    } else if (folderPath !== expectedFolder) {
       await this.host.assertNoKnownConflict?.(externalRoot, expectedFolder);
     }
     return { expectedFolder, externalRoot, folderPath };

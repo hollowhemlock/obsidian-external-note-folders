@@ -25,7 +25,7 @@ export interface AuditSessionHost {
   busyScan?: (notify: boolean) => { message: string; settled: Promise<void> } | undefined;
   configuration?: () => { ignorePatterns: string[]; templatePatterns: string[] };
   mutationState: () => AuditMutationState;
-  observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
+  observed?: (snapshot: AuditSnapshot) => void;
   scan: (options: AuditScanOptions) => Promise<AuditSnapshot>;
   scanContext?: () => ScanContext;
   scanFailure?: (failure: null | ScanFailure) => void;
@@ -157,20 +157,22 @@ export class AuditSession {
       this.scanStatus('Analyzing leaf folders…', true);
       const model = await this.host.analyze(snapshot, controller.signal);
       controller.signal.throwIfAborted();
-      // A superseded report can still reveal a second copy. Only completed, uncancelled reads count.
-      await this.host.observed?.(snapshot);
-      controller.signal.throwIfAborted();
       const after = this.host.mutationState();
       model.mutationWarning = mutationOverlaps(before, after);
-      if (this.scanSuperseded(startedRevision, model)) {
-        this.scanStatus('Scan superseded by a mutation. Verified working results retained.', false);
-        return;
-      }
       if (this.disposed || this.pendingRefresh) {
         return;
       }
-      await this.host.update(model, controller.signal);
+      const superseded = this.scanSuperseded(startedRevision, model);
+      if (!superseded) {
+        await this.host.update(model, controller.signal);
+      }
+      // A superseded scan can still reveal a duplicate. Publish synchronously after the last cancellable step.
       controller.signal.throwIfAborted();
+      this.host.observed?.(snapshot);
+      if (superseded) {
+        this.scanStatus('Scan superseded by a mutation. Verified working results retained.', false);
+        return;
+      }
       if (startedRevision !== this.revision) {
         return;
       }

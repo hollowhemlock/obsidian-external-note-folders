@@ -7,6 +7,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile
@@ -24,6 +25,8 @@ import {
 import type { MarkerRepairContext } from '../core/markerRepair.ts';
 import type { MarkerRepairHost } from './MarkerRepairController.ts';
 
+import { buildLeafReport } from '../core/leafReport.ts';
+import { scanAdoptionAudit } from '../storage/auditScan.ts';
 import { writeExpectedMarkerIfMissingOrMatching } from '../storage/boundExternalFolder.ts';
 import { listIncompleteSetupJournals } from '../storage/setupExecutor.ts';
 import { MarkerRepairController } from './MarkerRepairController.ts';
@@ -228,6 +231,50 @@ describe('shared marker repair service', () => {
     });
     expect(open).toHaveBeenCalledOnce();
     expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+  });
+
+  it('checks the physical Status selection against the directory derived for marker repair', async () => {
+    const f = await fixture();
+    const name = 'Caf\u00e9';
+    const notePath = `${name}.md`;
+    const expected = path.join(f.external, name);
+    const selected = path.join(f.external, name.normalize('NFD'));
+    await rename(path.join(f.vault, f.context.notePath), path.join(f.vault, notePath));
+    await mkdir(selected);
+    const scan = await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'unfiltered' });
+    const row = buildLeafReport(scan).tree?.find((item) => item.relativePath.normalize('NFC') === name);
+    expect(row?.folderPath).toBeDefined();
+    await mkdir(expected, { recursive: true });
+    const context = { ...f.context, notePath, targetPath: row!.folderPath };
+    const distinct = (await readdir(f.external)).filter((entry) => entry.normalize('NFC') === name).length === 2;
+    if (distinct) {
+      await expect(f.controller.check(context)).rejects.toThrow('different directories');
+      expect(await readdir(expected)).toEqual([]);
+      expect(await readdir(selected)).toEqual([]);
+      expect(await f.controller.pending()).toEqual([]);
+    } else {
+      await f.controller.execute(await f.controller.check(context));
+      expect(await readdir(selected)).toEqual([`${uuid}.exnf`]);
+    }
+  });
+
+  it.each(['confirmation', 'write'])('refuses a replacement directory at the same path at %s', async (when) => {
+    const f = await fixture();
+    await rename(f.target, path.join(f.external, 'Repository'));
+    await mkdir(f.target);
+    const plan = await f.controller.check(f.context);
+    const original = path.join(f.external, 'Previous');
+    async function replace(): Promise<void> {
+      await rename(f.target, original);
+      await mkdir(f.target);
+    }
+    if (when === 'confirmation') {
+      await replace();
+    }
+    const validate = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockImplementationOnce(replace);
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow('directory changed');
+    expect(await readdir(f.target)).toEqual([]);
+    expect(await readdir(original)).not.toContain(`${uuid}.exnf`);
   });
 
   it('rechecks physically distinct folders even when their Unicode spelling normalizes to the same target', async () => {

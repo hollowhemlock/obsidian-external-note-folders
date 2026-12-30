@@ -1,4 +1,7 @@
-import type { App } from 'obsidian';
+import type {
+  App,
+  PluginManifest
+} from 'obsidian';
 
 import { execFile } from 'node:child_process';
 import {
@@ -34,8 +37,10 @@ import {
 
 import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type { GroupAdoptionPlan } from '../core/groupAdoption.ts';
+import type { GroupAdoptionHost } from './GroupAdoptionController.ts';
 
 import { buildNoteRepair } from '../core/folderRepair.ts';
+import { Plugin } from '../Plugin.ts';
 import { inspectAdoption } from '../storage/adoptionInspection.ts';
 // eslint-disable-next-line import-x/no-namespace -- Observe the shared inspection boundary without replacing its implementation.
 import * as adoptionInspection from '../storage/adoptionInspection.ts';
@@ -236,6 +241,44 @@ describe('folder adoption controller recovery', () => {
     expect(await readGroupJournal(file!)).toMatchObject({ plan: { inspectionPolicy: checked.inspectionPolicy, uuid: preview.plan.uuid }, stage: 'complete' });
     expect(await readFile(marker, 'utf8')).toBe(bytes);
     expect((await readdir(f.folder)).filter((name) => name.endsWith('.exnf'))).toEqual([`${preview.plan.uuid}.exnf`]);
+  });
+
+  it.each([
+    ['Group/Child.md', 'Group'],
+    ['Group.md', 'Group/Child']
+  ])('binds %s in place to %s and resumes only its own marker after a Status scan', async (note, selected) => {
+    const f = await fixture();
+    const root = path.dirname(f.folder);
+    const folder = path.join(root, selected);
+    await mkdir(folder, { recursive: true });
+    await f.addNote(note, 'Keep this note');
+    const plugin = new Plugin(f.app, { id: 'review' } as PluginManifest);
+    plugin.settings = { ...plugin.settings, externalRootPath: root };
+    const commands = plugin as unknown as {
+      assertNoKnownConflict: NonNullable<GroupAdoptionHost['assertNoKnownConflict']>;
+      observeAudit: (scan: AuditSnapshot['external']) => Promise<void>;
+    };
+    f.assertNoKnownConflict.mockImplementation((...args) => commands.assertNoKnownConflict(...args));
+    f.observed.mockImplementation(async (snapshot) => commands.observeAudit(snapshot.external));
+    const { content, plan } = await f.controller.preview(folder, note, false, new AbortController().signal);
+    f.processFrontMatter.mockRejectedValueOnce(new Error('Interrupted note write'));
+    await expect(f.controller.execute(plan, content)).rejects.toThrow('Interrupted note write');
+    const [file] = await f.controller.pending();
+    const marker = path.join(folder, `${plan.uuid}.exnf`);
+    await writeFile(marker, 'original marker');
+    const other = path.join(root, 'Other');
+    await mkdir(other);
+    const copy = path.join(other, `${plan.uuid}.exnf`);
+    await writeFile(copy, '');
+    await commands.observeAudit((await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'unfiltered' })).external);
+    await expect(f.controller.resume(file!)).rejects.toThrow(other);
+    expect(await readFile(f.absolute(note), 'utf8')).toBe('Keep this note');
+    await rm(copy);
+    await f.controller.resume(file!);
+    expect(await readFile(f.absolute(note), 'utf8')).toContain(`exnf: ${plan.uuid}`);
+    expect(await readFile(marker, 'utf8')).toBe('original marker');
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(await f.controller.pending()).toEqual([]);
   });
 
   it('rechecks remembered markers after Status closes at preview, confirmation and resume without a root scan', async () => {
@@ -892,12 +935,12 @@ function createFixture(root: string): {
   absolute: (relative: string) => string;
   addNote: (relative: string, content: string) => Promise<void>;
   app: App;
-  assertNoKnownConflict: ReturnType<typeof vi.fn<(root: string, target: string, uuid?: string) => Promise<void>>>;
+  assertNoKnownConflict: ReturnType<typeof vi.fn<NonNullable<GroupAdoptionHost['assertNoKnownConflict']>>>;
   completed: ReturnType<typeof vi.fn<(change: import('../core/verifiedBindingChange.ts').VerifiedBindingChange) => void>>;
   controller: GroupAdoptionController;
   create: ReturnType<typeof vi.fn<(relative: string, content: string) => Promise<TFile>>>;
   folder: string;
-  observed: ReturnType<typeof vi.fn<(snapshot: AuditSnapshot) => void>>;
+  observed: ReturnType<typeof vi.fn<NonNullable<GroupAdoptionHost['observed']>>>;
   prepare: (source: null | string) => Promise<{ file: string; plan: GroupAdoptionPlan }>;
   processFrontMatter: ReturnType<typeof vi.fn<(file: TFile, update: (metadata: Record<string, unknown>) => void) => Promise<void>>>;
   refresh: ReturnType<typeof vi.fn<(mutating: boolean, scanning: boolean) => void>>;
@@ -953,8 +996,8 @@ function createFixture(root: string): {
   } as unknown as App;
   const templatePatterns: string[] = [];
   const scans = new ExternalScanCoordinator();
-  const assertNoKnownConflict = vi.fn<(root: string, target: string, uuid?: string) => Promise<void>>().mockResolvedValue(undefined);
-  const observed = vi.fn<(snapshot: AuditSnapshot) => void>();
+  const assertNoKnownConflict = vi.fn<NonNullable<GroupAdoptionHost['assertNoKnownConflict']>>().mockResolvedValue(undefined);
+  const observed = vi.fn<NonNullable<GroupAdoptionHost['observed']>>();
   const refresh = vi.fn<(mutating: boolean, scanning: boolean) => void>();
   let mutating = false;
   const completed = vi.fn<(change: import('../core/verifiedBindingChange.ts').VerifiedBindingChange) => void>();
@@ -1024,7 +1067,7 @@ async function rememberChangedCopy(f: ReturnType<typeof createFixture>, uuid: st
   f.observed.mockImplementation((snapshot) => {
     locations.observed(snapshot.external);
   });
-  f.observed(await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'unfiltered' }));
+  await f.observed(await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'unfiltered' }));
   expect(locations.known(root, uuid)).toContain(backup);
   await rename(marker, malformed);
   f.assertNoKnownConflict.mockImplementation(async (external, target, id = '') => {

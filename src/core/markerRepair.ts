@@ -31,6 +31,7 @@ export interface MarkerRepairOmission {
 }
 export interface MarkerRepairPlan {
   action: 'create-missing-marker';
+  directoryId?: string;
   errors: string[];
   externalRootPath: string;
   knownMatches: string[];

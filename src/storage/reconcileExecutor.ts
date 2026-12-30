@@ -4,29 +4,24 @@ import {
   lstat,
   mkdir,
   readdir,
-  readFile,
   rename,
   writeFile
 } from 'node:fs/promises';
 import path from 'node:path';
 
-import type { ParsedExnfMarkerFile } from '../core/marker.ts';
 import type {
   ReconcileMoveRow,
   ReconcilePlan
 } from '../core/reconcilePlan.ts';
 
 import { buildExternalRootIgnoreMatcher } from '../core/externalRootIgnore.ts';
-import {
-  classifyExnfMarkerFileName,
-  findLegacyMarkerConflict,
-  formatLegacyMarkerConflictMessage,
-  parseLegacyExnfMarkerFile,
-  parseUuidNamedExnfMarkerFile
-} from '../core/marker.ts';
+import { classifyExnfMarkerFileName } from '../core/marker.ts';
 import { assertPathIsWithinRoot } from '../core/pathPolicy.ts';
 import { blockReconcileLocations } from '../core/reconcilePlan.ts';
-import { resolveExternalRootPath } from './boundExternalFolder.ts';
+import {
+  inspectFolderMarkers,
+  resolveExternalRootPath
+} from './boundExternalFolder.ts';
 import { findKnownMarkerConflicts } from './markerRepairInspection.ts';
 import { inspectSetupTarget } from './setupTarget.ts';
 
@@ -125,7 +120,7 @@ export async function checkReconcileLocations(
     try {
       if (shared.has(sourcePath)) {
         await assertNoSymlinkInMovePath(root, sourcePath);
-        await assertMarkerMatches(sourcePath, uuid, reserved);
+        await assertMarkerMatches(root, sourcePath, uuid, reserved, locations);
       }
       const conflicts = await findKnownMarkerConflicts(root, sourcePath, uuid, known(uuid, sourcePath));
       conflicts.push(...await findKnownMarkerConflicts(root, targetPath, uuid, known('', targetPath)));
@@ -200,60 +195,32 @@ export async function executeReconcilePlan(
   };
 }
 
-async function assertMarkerMatches(folderPath: string, uuid: string, reserved: ReadonlySet<string>): Promise<void> {
-  const entries = await readdir(folderPath, { withFileTypes: true });
-  const parsedMarkers: ParsedExnfMarkerFile[] = [];
-  const otherUuids = new Set<string>();
-  let foundMatchingMarker = false;
-  for (const entry of entries) {
-    if (!entry.isFile()) {
-      continue;
-    }
-
-    const markerPath = path.join(folderPath, entry.name);
-    try {
-      const fileNameResult = classifyExnfMarkerFileName(entry.name);
-      if (fileNameResult.kind === 'not-marker') {
-        continue;
-      }
-
-      const marker = fileNameResult.kind === 'uuid-named'
-        ? parseUuidNamedExnfMarkerFile(entry.name)
-        : parseLegacyExnfMarkerFile(entry.name, await readFile(markerPath, 'utf8'));
-      parsedMarkers.push({
-        format: marker.format,
-        markerPath,
-        uuid: marker.uuid
-      });
-      if (marker.uuid === uuid) {
-        foundMatchingMarker = true;
-        continue;
-      }
-      otherUuids.add(marker.uuid);
-    } catch (error: unknown) {
-      throw new Error(`Marker at ${markerPath} is malformed: ${error instanceof Error ? error.message : 'Unknown marker parse error.'}`, {
-        cause: error
-      });
-    }
+async function assertMarkerMatches(
+  root: string,
+  folderPath: string,
+  uuid: string,
+  reserved: ReadonlySet<string>,
+  evidence: MoveEvidence
+): Promise<void> {
+  const { malformedMarker, markerConflict, uuids } = await inspectFolderMarkers(folderPath, { rejectNonFileMarkers: true });
+  // A rename carries every marker, including UUIDs with no current vault owner (ADR-0025).
+  evidence.observedMarkers?.(root, uuids.map((id) => ({ folderPath, uuid: id })));
+  if (malformedMarker) {
+    throw new Error(`Marker at ${malformedMarker.markerPath} is malformed: ${malformedMarker.message}`);
   }
-
-  const legacyConflict = findLegacyMarkerConflict(parsedMarkers);
-  if (legacyConflict) {
-    throw new Error(`Marker conflict at ${folderPath}: ${formatLegacyMarkerConflictMessage(legacyConflict)}`);
+  if (markerConflict) {
+    throw new Error(`Marker conflict at ${folderPath}: ${markerConflict.message}`);
   }
-
-  for (const other of otherUuids) {
-    if (reserved.has(other)) {
+  for (const other of uuids) {
+    if (other !== uuid && reserved.has(other)) {
       throw new Error(`Moving this source would also move the binding for UUID ${other}.`);
     }
   }
-  if (foundMatchingMarker) {
+  if (uuids.includes(uuid)) {
     return;
   }
 
-  const detail = otherUuids.size > 0
-    ? ` Found marker UUID(s): ${[...otherUuids].sort().join(', ')}.`
-    : '';
+  const detail = uuids.length ? ` Found marker UUID(s): ${uuids.join(', ')}.` : '';
   throw new Error(`Expected marker UUID ${uuid} was not found in ${folderPath}.${detail}`);
 }
 
@@ -361,7 +328,7 @@ async function executeMove(
     await assertSafeMoveSource(externalRootPath, row.sourcePath, evidence);
     await assertNoSymlinkInMovePath(externalRootPath, row.sourcePath);
     await assertNoSymlinkInMovePath(externalRootPath, row.targetPath);
-    await assertMarkerMatches(row.sourcePath, row.uuid, reserved);
+    await assertMarkerMatches(externalRootPath, row.sourcePath, row.uuid, reserved, evidence);
     await assertNoDescendantMarker(row.targetPath);
     await assertTargetMissing(row.targetPath);
     await assertNoAncestorMarker(externalRootPath, row.targetPath);
@@ -370,7 +337,7 @@ async function executeMove(
     }
     await mkdir(path.dirname(row.targetPath), { recursive: true });
     await rename(row.sourcePath, row.targetPath);
-    await assertMarkerMatches(row.targetPath, row.uuid, reserved);
+    await assertMarkerMatches(externalRootPath, row.targetPath, row.uuid, reserved, evidence);
     entry.outcome = 'success';
   } catch (error: unknown) {
     entry.message = error instanceof Error ? error.message : 'Unknown reconcile move failure.';

@@ -30,12 +30,16 @@ To bind a folder that already exists, select it in **External folder status** an
 choose **Adopt this folder…**. Choose a suggested note or create one, inspect the
 preview, and confirm. Selecting a suggestion alone writes nothing. **Bind without
 moving** preserves a selected note's location; a different expected path is
-shown as **Path differs**. After adoption, the status and identity columns update
+shown as **Path differs**. The selected folder can be above or below that
+expected path. Resume checks the marker written by this operation and stops
+if another copy appears. After adoption, the status and identity columns update
 automatically so you can continue to the next folder without refreshing.
 
 If an identified note's expected folder has lost its marker, use **Create missing
 marker**. Review the existing UUID and proposed marker path, then confirm
-**Create marker**. Do not assign a replacement UUID. If an operation was
+**Create marker**. The selected and expected paths must identify the same
+physical directory. If the directory changes after preview, review it again.
+Do not assign a replacement UUID. If an operation was
 interrupted, choose **Review pending operation** before trying another change.
 
 Path-drift moves retain stricter checks: incomplete scan coverage can disable a

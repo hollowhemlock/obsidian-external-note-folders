@@ -23,6 +23,7 @@ import {
 
 import type { ReconcilePlan } from './core/reconcilePlan.ts';
 import type { FolderLocations } from './obsidian/FolderLocations.ts';
+import type { MarkerRepairController } from './obsidian/MarkerRepairController.ts';
 
 import { Plugin } from './Plugin.ts';
 import { DEFAULT_SETTINGS } from './PluginSettings.ts';
@@ -44,6 +45,7 @@ const third = '323e4567-e89b-42d3-a456-426614174000';
 
 interface Commands {
   locations: FolderLocations;
+  markerRepairs: () => MarkerRepairController;
   runReconcileCommand: () => Promise<void>;
   runReconcileExecuteCommand: (plan: ReconcilePlan) => Promise<void>;
   withProgressModal: <T>(title: string, description: string, operation: () => Promise<T>) => Promise<T>;
@@ -55,6 +57,41 @@ describe('reconcile location checks', () => {
   afterEach(async () => {
     preview.mockClear();
     await Promise.all(roots.splice(0).map(async (root) => rm(root, { force: true, recursive: true })));
+  });
+
+  it('retains every moved marker after restart so a later repair cannot duplicate an orphan (ADR-0025)', async () => {
+    const notes = new Map([['Alpha.md', alpha], ['Beta.md', beta]]);
+    const { commands, plugin, root } = await prepareMoves(roots, notes);
+    await writeFile(path.join(root, 'Archive', 'Alpha', `${third}.exnf`), '');
+    await commands.runReconcileCommand();
+    const plan = preview.mock.calls[0]![0];
+    expect(plan.rows).toContainEqual({ currentExternalFolder: 'Archive/Alpha', kind: 'orphan', uuid: third });
+    await commands.runReconcileExecuteCommand(plan);
+    const moved = path.join(root, 'Alpha');
+    expect((await readdir(moved)).sort()).toEqual([`${alpha}.exnf`, `${third}.exnf`]);
+
+    // The orphan's note arrives on this device after the rename. No intervening root scan.
+    const restarted = new Plugin(plugin.app, plugin.manifest);
+    restarted.settings = plugin.settings;
+    const fresh = restarted as unknown as Commands;
+    notes.set('Gamma.md', third);
+    const targetPath = path.join(root, 'Gamma');
+    await mkdir(targetPath);
+    const repair = fresh.markerRepairs();
+    const previewRepair = await repair.check({
+      externalRootPath: root,
+      ignorePatterns: restarted.settings.externalRootIgnorePatterns,
+      knownFolders: [],
+      notePath: 'Gamma.md',
+      targetPath,
+      templatePatterns: [],
+      uuid: third
+    });
+    expect(previewRepair.knownMatches).toEqual([moved]);
+    await expect(repair.execute(previewRepair)).rejects.toThrow(moved);
+    expect(await readdir(targetPath)).toEqual([]);
+    expect(fresh.locations.known(root, alpha)).toContain(moved);
+    expect(fresh.locations.known(root, third)).toContain(moved);
   });
 
   it('skips a source that gained an unavailable binding after preview and still moves its safe sibling', async () => {
@@ -167,9 +204,18 @@ async function prepareMoves(roots: string[], notes: Map<string, string>): Promis
   const vault = await realpath(await mkdtemp(path.join(os.tmpdir(), 'exnf-reconcile-')));
   roots.push(vault);
   const root = path.join(vault, 'external');
+  const store = new Map<string, unknown>();
   const app = {
+    loadLocalStorage: (key: string): unknown => store.get(key),
+    saveLocalStorage: (key: string, value: unknown): void => {
+      store.set(key, value);
+    },
     vault: {
-      adapter: { getBasePath: () => vault, read: async (file: string) => `---\nexnf: ${notes.get(file)!}\n---\n` },
+      adapter: {
+        getBasePath: () => vault,
+        list: async () => ({ files: [...notes.keys()], folders: [] }),
+        read: async (file: string) => `---\nexnf: ${notes.get(file)!}\n---\n`
+      },
       configDir: '.test-config',
       getMarkdownFiles: () => [...notes.keys()].map((file) => ({ path: file }))
     },

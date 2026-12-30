@@ -64,13 +64,14 @@ export class MarkerRepairController {
     assertBindingNoteAllowed(context.notePath, this.host.settings().templateExcludePatterns);
     const current = await this.context(context.notePath, context.targetPath, context.uuid, context.knownFolders);
     const notes = await readMarkerRepairNotes(this.app, current.templatePatterns, signal);
-    const { inspection, knownMatches } = await inspectMarkerRepair(current, signal);
+    const { directoryId, inspection, knownMatches } = await inspectMarkerRepair(current, signal);
     signal?.throwIfAborted();
     this.host.observedMarkers?.(inspection.externalRootPath, inspection.observedMarkers ?? []);
     if (mutationSequence !== this.host.sequence()) {
       throw new Error('Bindings changed during inspection. Preview again.');
     }
-    return buildMarkerRepairPlan({ context: current, inspection, knownMatches, mutationSequence, notes });
+    const plan = buildMarkerRepairPlan({ context: current, inspection, knownMatches, mutationSequence, notes });
+    return directoryId ? { ...plan, directoryId } : plan;
   }
 
   public dispose(): void {
@@ -257,7 +258,14 @@ export class MarkerRepairController {
         signal?.throwIfAborted();
         if (!fresh.markerPresent) {
           try {
-            await writeExpectedMarkerIfMissingOrMatching({ externalRootPath: plan.externalRootPath, notePath: plan.notePath, uuid: plan.uuid });
+            await writeExpectedMarkerIfMissingOrMatching({
+              externalRootPath: plan.externalRootPath,
+              notePath: plan.notePath,
+              rejectNonFileMarkers: true,
+              ...(plan.directoryId ? { selectedDirectoryId: plan.directoryId } : {}),
+              selectedFolder: plan.targetPath,
+              uuid: plan.uuid
+            });
           } catch (error: unknown) {
             if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EEXIST') {
               throw error;
@@ -276,6 +284,9 @@ export class MarkerRepairController {
     const fresh = await this.check(plan.repairContext, signal);
     if (fresh.errors.length) {
       throw new Error(fresh.errors.join('\n'));
+    }
+    if (!plan.directoryId || plan.directoryId !== fresh.directoryId) {
+      throw new Error('The selected directory changed. Preview again.');
     }
     if (!sameMarkerRepairScope(plan, fresh)) {
       throw new Error('Repair settings or exclusions changed. Preview again.');

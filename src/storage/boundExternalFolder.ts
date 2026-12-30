@@ -42,6 +42,7 @@ export interface ExpectedExternalFolderInput {
   notePath: string;
   observed?: MarkerObserver;
   rejectNonFileMarkers?: boolean;
+  selectedFolder?: string;
   uuid: string;
 }
 
@@ -81,6 +82,17 @@ export async function assertExpectedMarkerMatches(input: ExpectedExternalFolderI
     }
 
     throwExpectedInspectionError(inspection);
+  }
+}
+
+/** Normalized path equality alone does not authorize writing to a different directory. */
+export async function assertSelectedDirectory(root: string, selected: string, expected: string): Promise<void> {
+  if (selected === expected) {
+    return; // The caller already inspected this exact path.
+  }
+  await assertExistingPathHasNoSymlinks(root, selected, 'Selected external folder path');
+  if (!await sameDirectory(selected, expected)) {
+    throw new Error(`The selected folder and expected folder are different directories: ${selected} and ${expected}.`);
   }
 }
 
@@ -135,6 +147,9 @@ export async function inspectExpectedExternalFolder(
   }
 
   const markerInspection = await inspectFolderMarkers(targetFolderPath, input);
+  if (input.selectedFolder !== undefined) {
+    await assertSelectedDirectory(canonicalRootPath, input.selectedFolder, targetFolderPath);
+  }
   if (markerInspection.markerConflict) {
     return {
       folderPath: targetFolderPath,
@@ -179,6 +194,61 @@ export async function inspectExpectedExternalFolder(
   return {
     folderPath: targetFolderPath,
     kind: 'unmarked'
+  };
+}
+
+export async function inspectFolderMarkers(
+  folderPath: string,
+  options: { observed?: MarkerObserver | undefined; rejectNonFileMarkers?: boolean }
+): Promise<FolderMarkerInspection> {
+  const entries = await readdir(folderPath, {
+    encoding: 'utf8',
+    withFileTypes: true
+  });
+  const parsedMarkers: ParsedExnfMarkerFile[] = [];
+  let malformedMarker: FolderMarkerInspection['malformedMarker'] = null;
+
+  for (const entry of entries) {
+    if (!entry.isFile() && !options.rejectNonFileMarkers) {
+      continue;
+    }
+
+    const markerPath = path.join(folderPath, entry.name);
+    try {
+      const fileNameResult = classifyExnfMarkerFileName(entry.name);
+      if (fileNameResult.kind === 'not-marker') {
+        continue;
+      }
+      if (!entry.isFile() || entry.isSymbolicLink()) {
+        throw new Error('Marker path is not a regular file.');
+      }
+
+      const marker = fileNameResult.kind === 'uuid-named'
+        ? parseUuidNamedExnfMarkerFile(entry.name)
+        : parseLegacyExnfMarkerFile(entry.name, await readFile(markerPath, 'utf8'));
+      parsedMarkers.push({
+        format: marker.format,
+        markerPath,
+        uuid: marker.uuid
+      });
+    } catch (error: unknown) {
+      malformedMarker ??= { markerPath, message: toError(error).message };
+    }
+  }
+
+  // Retain every positive observation even if another marker prevents opening this folder.
+  const uuids = [...new Set(parsedMarkers.map((marker) => marker.uuid))].sort();
+  options.observed?.(folderPath, uuids);
+  const legacyMarkerConflict = findLegacyMarkerConflict(parsedMarkers);
+  return {
+    malformedMarker,
+    markerConflict: legacyMarkerConflict
+      ? {
+        markerPath: legacyMarkerConflict.legacyMarkerPath,
+        message: formatLegacyMarkerConflictMessage(legacyMarkerConflict)
+      }
+      : null,
+    uuids
   };
 }
 
@@ -258,10 +328,24 @@ export async function resolveExternalRootPath(externalRootPath: string): Promise
   return await realpath(trimmedRootPath);
 }
 
+export async function sameDirectory(folder: string, target: string): Promise<boolean> {
+  try {
+    return await navigationDirectoryId(folder) === await navigationDirectoryId(target);
+  } catch (error: unknown) {
+    if (isMissingFileError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 export async function writeExpectedMarkerIfMissingOrMatching(
-  input: ExpectedExternalFolderInput
+  input: { selectedDirectoryId?: string } & ExpectedExternalFolderInput
 ): Promise<WriteExpectedMarkerIfUnmarkedResult> {
   const inspection = await inspectExpectedExternalFolder(input);
+  if (input.selectedDirectoryId !== undefined && await navigationDirectoryId(inspection.folderPath) !== input.selectedDirectoryId) {
+    throw new Error('The selected directory changed. Preview again.');
+  }
   if (inspection.kind === 'bound') {
     return {
       folderPath: inspection.folderPath,
@@ -429,61 +513,6 @@ function getOpenCommand(): { arguments: string[]; detached: boolean; file: strin
     arguments: [],
     detached: false,
     file: 'xdg-open'
-  };
-}
-
-async function inspectFolderMarkers(
-  folderPath: string,
-  options: { observed?: MarkerObserver | undefined; rejectNonFileMarkers?: boolean }
-): Promise<FolderMarkerInspection> {
-  const entries = await readdir(folderPath, {
-    encoding: 'utf8',
-    withFileTypes: true
-  });
-  const parsedMarkers: ParsedExnfMarkerFile[] = [];
-  let malformedMarker: FolderMarkerInspection['malformedMarker'] = null;
-
-  for (const entry of entries) {
-    if (!entry.isFile() && !options.rejectNonFileMarkers) {
-      continue;
-    }
-
-    const markerPath = path.join(folderPath, entry.name);
-    try {
-      const fileNameResult = classifyExnfMarkerFileName(entry.name);
-      if (fileNameResult.kind === 'not-marker') {
-        continue;
-      }
-      if (!entry.isFile() || entry.isSymbolicLink()) {
-        throw new Error('Marker path is not a regular file.');
-      }
-
-      const marker = fileNameResult.kind === 'uuid-named'
-        ? parseUuidNamedExnfMarkerFile(entry.name)
-        : parseLegacyExnfMarkerFile(entry.name, await readFile(markerPath, 'utf8'));
-      parsedMarkers.push({
-        format: marker.format,
-        markerPath,
-        uuid: marker.uuid
-      });
-    } catch (error: unknown) {
-      malformedMarker ??= { markerPath, message: toError(error).message };
-    }
-  }
-
-  // Retain every positive observation even if another marker prevents opening this folder.
-  const uuids = [...new Set(parsedMarkers.map((marker) => marker.uuid))].sort();
-  options.observed?.(folderPath, uuids);
-  const legacyMarkerConflict = findLegacyMarkerConflict(parsedMarkers);
-  return {
-    malformedMarker,
-    markerConflict: legacyMarkerConflict
-      ? {
-        markerPath: legacyMarkerConflict.legacyMarkerPath,
-        message: formatLegacyMarkerConflictMessage(legacyMarkerConflict)
-      }
-      : null,
-    uuids
   };
 }
 

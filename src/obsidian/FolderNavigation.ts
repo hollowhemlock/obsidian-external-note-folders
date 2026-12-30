@@ -21,8 +21,7 @@ import { chooseInitialOpenExternalFolderAction } from '../core/openExternalFolde
 import { buildOpenExternalFolderRecoveryPlan } from '../core/openExternalFolderRecovery.ts';
 import {
   deriveExternalFolderPath,
-  deriveExternalFolderRelativeSegments,
-  normalizePathForIdentity as identity
+  deriveExternalFolderRelativeSegments
 } from '../core/pathPolicy.ts';
 import {
   inspectExpectedExternalFolder,
@@ -30,7 +29,8 @@ import {
   inspectRootMarkerUuids,
   navigationDirectoryId,
   navigationFolderExists,
-  resolveExternalRootPath
+  resolveExternalRootPath,
+  sameDirectory
 } from '../storage/boundExternalFolder.ts';
 import { scanExternalRoot } from '../storage/scanExternalRoot.ts';
 import {
@@ -106,10 +106,7 @@ export class FolderNavigation {
       throw new Error('The root, note or binding changed. Refresh external folder status.');
     }
     const select = { ...fresh, owner };
-    const extras = await this.verifyMarker(select, folder);
-    if (notes.some((note) => note.uuid !== owner.uuid && !extras.includes(note.uuid))) {
-      throw new Error('Marker changed. Refresh external folder status.');
-    }
+    const extras = await this.verifyMarker(select, folder, notes);
     await this.launch(select, { extras, folder });
   }
 
@@ -158,41 +155,61 @@ export class FolderNavigation {
   }
 
   private async compare(request: Request): Promise<void> {
+    const { owners, root } = request;
     const rows: NavigationRow[] = [];
-    const destinations = new Map<string, { folder: string; notes: string[]; select: Selection }>();
-    for (const owner of request.owners) {
-      const select = { ...request, owner };
-      const actions = [this.host.ui.noteAction(owner.notePath)];
-      let detail = 'No verified location on this device.';
+    const candidates = new Map<string, NavigationOwner[]>();
+    for (const owner of owners) {
+      const folders = this.host.locations.known(root, owner.uuid);
       try {
-        const { matches } = await this.checkLocations(select);
-        for (const match of matches) {
-          const { folder } = match;
-          if ('unchecked' in match) {
-            rows.push({ actions: [], text: `${owner.notePath} · Unchecked: ${folder} · ${match.unchecked}` });
-            continue;
-          }
-          const id = await navigationDirectoryId(folder);
-          const item = destinations.get(id) ?? { folder, notes: [], select };
-          item.notes.push(owner.notePath);
-          destinations.set(id, item);
+        folders.unshift(deriveExternalFolderPath(owner.notePath, root));
+      } catch (error: unknown) {
+        rows.push({ actions: [], text: `${owner.notePath} · Unchecked: ${String(error)}` });
+      }
+      for (const folder of new Set(folders)) {
+        candidates.set(folder, [...candidates.get(folder) ?? [], owner]);
+      }
+    }
+    // A location remembered for one owner can also contain (or now belong to) another.
+    const destinations = new Map<string, NavigationRow>();
+    const verified = new Set<NavigationOwner>();
+    for (const [folder, expected] of candidates) {
+      try {
+        const uuids = await this.readLocation(root, folder);
+        for (const owner of expected) {
+          this.host.locations.checked(root, owner.uuid, folder, uuids.includes(owner.uuid));
         }
-        if (matches.some((match) => !('unchecked' in match))) {
-          detail = 'See the verified locations below.';
-        } else {
-          actions.push({ closeOnSelect: true, label: `Find folder for ${owner.notePath}`, run: async (): Promise<void> => this.follow(select) });
+        const notes = owners.filter((owner) => uuids.includes(owner.uuid));
+        const [owner] = notes;
+        if (!owner) {
+          continue;
+        }
+        if (folder === root) {
+          throw new Error('The external root cannot be opened as a bound folder.');
+        }
+        const id = await navigationDirectoryId(folder);
+        if (!destinations.has(id)) {
+          destinations.set(id, {
+            actions: [{ label: 'Inspect folder', run: async (): Promise<void> => this.inspect({ ...request, owner }, folder, notes) }],
+            text: `${notes.map((note) => note.notePath).join(', ')} → ${folder}`
+          });
+          for (const note of notes) {
+            verified.add(note);
+          }
         }
       } catch (error: unknown) {
-        detail = `Unchecked. ${String(error)}`;
+        rows.push({ actions: [], text: `${expected.map((note) => note.notePath).join(', ')} · Unchecked: ${folder} · ${String(error)}` });
+      }
+    }
+    for (const owner of owners) {
+      const select = { ...request, owner };
+      const actions = [this.host.ui.noteAction(owner.notePath)];
+      const detail = verified.has(owner) ? 'See the verified locations below.' : 'No verified location on this device.';
+      if (!verified.has(owner)) {
+        actions.push({ closeOnSelect: true, label: `Find folder for ${owner.notePath}`, run: async (): Promise<void> => this.follow(select) });
       }
       rows.push({ actions, text: `${owner.notePath} · ${owner.uuid} · ${detail}` });
     }
-    for (const { folder, notes, select } of destinations.values()) {
-      rows.push({
-        actions: [{ label: 'Inspect folder', run: async (): Promise<void> => this.inspect(select, folder) }],
-        text: `${notes.join(', ')} → ${folder}`
-      });
-    }
+    rows.push(...destinations.values());
     await this.validate(request);
     this.review(request, `Competing folder notes for ${request.source}`, () => {
       this.host.ui.compare(
@@ -234,9 +251,9 @@ export class FolderNavigation {
     });
   }
 
-  private async inspect(select: Selection, folder: string): Promise<void> {
+  private async inspect(select: Selection, folder: string, notes?: NavigationOwner[]): Promise<void> {
     await this.validate(select);
-    await this.launch(select, { extras: await this.verifyMarker(select, folder), folder });
+    await this.launch(select, { extras: await this.verifyMarker(select, folder, notes), folder });
   }
 
   private async inspectExpected(root: string, owner: NavigationOwner): Promise<ExpectedExternalFolderState> {
@@ -257,7 +274,7 @@ export class FolderNavigation {
     let competing: string | undefined;
     try {
       const child = deriveExternalFolderPath(source, root);
-      if (identity(child) !== identity(match.folder) && await navigationFolderExists(root, child)) {
+      if (child !== match.folder && await navigationFolderExists(root, child) && !await sameDirectory(child, match.folder)) {
         competing = child;
       }
     } catch { /* An unavailable child path cannot invalidate the verified launch or suppress marker warnings. */ }
@@ -275,8 +292,7 @@ export class FolderNavigation {
 
   private async markerCheck(select: Selection, folder: string): Promise<MarkerCheck> {
     const { owner: { uuid }, root } = select;
-    const observed = this.observe(root);
-    const uuids = root === folder ? await inspectRootMarkerUuids(root, observed) : (await inspectNavigationFolder(root, folder, observed)).uuids;
+    const uuids = await this.readLocation(root, folder);
     if (!uuids.includes(uuid)) {
       return null;
     }
@@ -379,6 +395,13 @@ export class FolderNavigation {
         }
       });
     }
+  }
+
+  private async readLocation(root: string, folder: string): Promise<string[]> {
+    const observed = this.observe(root);
+    const uuids = root === folder ? await inspectRootMarkerUuids(root, observed) : (await inspectNavigationFolder(root, folder, observed)).uuids;
+    this.live();
+    return uuids;
   }
 
   private async request(source: string): Promise<Request> {
@@ -568,10 +591,10 @@ export class FolderNavigation {
     }
   }
 
-  private async verifyMarker(select: Selection, folder: string): Promise<string[]> {
+  private async verifyMarker(select: Selection, folder: string, notes: NavigationOwner[] = []): Promise<string[]> {
     const extras = await this.markerCheck(select, folder);
     this.live();
-    if (!Array.isArray(extras)) {
+    if (!Array.isArray(extras) || notes.some((note) => note.uuid !== select.owner.uuid && !extras.includes(note.uuid))) {
       throw new Error('Marker changed. Run Open again.');
     }
     return extras;

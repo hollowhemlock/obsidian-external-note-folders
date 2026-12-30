@@ -57,7 +57,8 @@ export type AdoptionBlockedNoteReason =
   | 'target-already-identified'
   | 'target-contains-skipped-directory'
   | 'target-has-malformed-marker'
-  | 'target-skipped';
+  | 'target-skipped'
+  | 'unsafe-target';
 
 export interface AdoptionBlockedNoteRow {
   externalFolder: null | string;
@@ -66,6 +67,8 @@ export interface AdoptionBlockedNoteRow {
   notePath: string;
   reason: AdoptionBlockedNoteReason;
 }
+
+export type AdoptionConflict = Pick<AdoptionBlockedNoteRow, 'message' | 'reason'>;
 
 export interface AdoptionPlan {
   errors: string[];
@@ -148,7 +151,7 @@ interface RelevantFolderIndex {
 
 export function buildExactPathAdoptionPlan(input: {
   externalScan: ExternalScanResult;
-  knownConflicts?: ReadonlyMap<string, string>;
+  knownConflicts?: ReadonlyMap<string, AdoptionConflict>;
   mutationSequence: number;
   notePaths: readonly string[];
   vaultScan: VaultScanResult;
@@ -280,7 +283,7 @@ function* buildAdoptionRowsSteps(
   vaultScan: VaultScanResult,
   externalScan: ExternalScanResult,
   includeResidual: boolean,
-  knownConflicts?: ReadonlyMap<string, string>
+  knownConflicts?: ReadonlyMap<string, AdoptionConflict>
 ): Generator<void, AdoptionPlanningResult> {
   const {
     blockedRows,
@@ -689,9 +692,9 @@ function buildWarnings(vaultScan: VaultScanResult, externalScan: ExternalScanRes
   ].sort();
 }
 
-function classifyExactMatch({ externalFolder, notePath }: NoteCandidate, folderPath: string, conflict?: string): AdoptionPlanRow {
+function classifyExactMatch({ externalFolder, notePath }: NoteCandidate, folderPath: string, conflict?: AdoptionConflict): AdoptionPlanRow {
   return conflict
-    ? { externalFolder, kind: 'blocked-note', message: conflict, notePath, reason: 'known-marker-conflict' }
+    ? { ...conflict, externalFolder, kind: 'blocked-note', notePath }
     : { externalFolder, folderPath, kind: 'adopt', notePath };
 }
 

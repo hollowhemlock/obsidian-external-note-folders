@@ -401,6 +401,62 @@ describe('setup command safety', () => {
     expect(f.writeNote).not.toHaveBeenCalled();
   });
 
+  it('requires bulk adoption and resume to verify the physical folder for a Unicode-equivalent note', async () => {
+    const f = await createFixture();
+    const root = await realpath(f.root);
+    const name = 'Caf\u00e9';
+    const folderPath = path.join(root, name.normalize('NFD'));
+    const derived = path.join(root, name);
+    f.file.path = `${name}.md`;
+    await mkdir(folderPath);
+    const { plan } = await f.commands.buildExactPathAdoptionAnalysis();
+    await mkdir(derived, { recursive: true });
+    if ((await readdir(root)).filter((entry) => entry.normalize('NFC') === name).length === 1) {
+      expect(plan.summary.adoptableLeafMatches).toBe(1);
+      return;
+    }
+    expect(plan.rows).toContainEqual(expect.objectContaining({ notePath: f.file.path, reason: 'unsafe-target' }));
+    const row = { externalFolder: name, folderPath, kind: 'adopt' as const, notePath: f.file.path };
+    const operations = f.commands.buildAdoptionExecutionOperations(root);
+    await expect(operations.writeMarker(row, UUID)).rejects.toThrow('different directories');
+    expect(await readdir(derived)).toEqual([]);
+    await writeFile(path.join(derived, `${UUID}.exnf`), '');
+    await expect(operations.assertMarkerMatches(row, UUID)).rejects.toThrow('different directories');
+    await expect(operations.writeNoteUuid(row, UUID)).rejects.toThrow('different directories');
+    expect(await readdir(folderPath)).toEqual([]);
+    expect(f.writeNote).not.toHaveBeenCalled();
+  });
+
+  it.each(['marker directory', 'link', 'changed after preview'])('checks bulk targets before journaling (%s)', async (scenario) => {
+    const f = await createFixture();
+    const beta = path.join(f.root, 'Beta');
+    await mkdir(beta);
+    f.addOwner('Beta.md');
+    await writeFile(path.join(f.root, 'Beta.md'), 'unassigned');
+    f.plugin.app.metadataCache.getFileCache = (): null => null;
+    const initial = scenario === 'changed after preview' ? (await f.commands.buildExactPathAdoptionAnalysis()).plan : undefined;
+    if (scenario === 'link') {
+      await symlink(beta, path.join(f.targetPath, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    } else {
+      await mkdir(path.join(f.targetPath, 'bad.exnf'));
+    }
+    if (initial) {
+      expect(initial.summary.adoptableLeafMatches).toBe(2);
+      await f.commands.runAdoptionExecuteCommand(initial);
+      expect(adoption.mock.calls[0]?.[0].summary).toMatchObject({ adoptableLeafMatches: 1, blockedCandidates: 1 });
+      expect(f.writeNote).not.toHaveBeenCalled();
+      expect(await readdir(f.root)).not.toContain('.test-config');
+    }
+    const { plan } = await f.commands.buildExactPathAdoptionAnalysis();
+    expect(plan.summary).toMatchObject({ adoptableLeafMatches: 1, blockedCandidates: 1 });
+    expect(plan.markdownReport).toContain(scenario === 'link' ? 'linked' : 'bad.exnf');
+    await f.commands.runAdoptionExecuteCommand(plan);
+    expect(await readdir(beta)).toEqual([expect.stringMatching(/\.exnf$/u)]);
+    expect(f.writeNote).toHaveBeenCalledOnce();
+    expect(f.writeNote.mock.calls[0]![0].path).toBe('Beta.md');
+    expect(await readdir(f.targetPath)).toEqual([scenario === 'link' ? 'linked' : 'bad.exnf']);
+  });
+
   it.each(['preview', 'confirmation', 'removed'])('rechecks Status markers for bulk adoption at %s without stranding siblings', async (when) => {
     const f = await createFixture();
     const root = await realpath(f.root);

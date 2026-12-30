@@ -49,7 +49,7 @@ export interface LeafReportTabOptions {
   externalRoot: () => string;
   inspectBinding?: (root: string, folder: string, notes: NavigationOwner[]) => Promise<void>;
   mutationState: () => AuditMutationState;
-  observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
+  observed?: (snapshot: AuditSnapshot, resolvedRoot: string) => void;
   openTemplateSettings?: () => void;
   pending?: () => Promise<number>;
   pendingRepairs?: () => Promise<{ targetPath: string }[]>;
@@ -208,7 +208,12 @@ export class LeafReportTab extends ItemView {
         templatePatterns: [...(this.options.templatePatterns?.() ?? [])]
       }),
       mutationState: this.options.mutationState,
-      observed: (snapshot): Promise<void> | void => this.options.observed?.(snapshot),
+      observed: (snapshot): void => {
+        const root = this.inspectionRoots.get(snapshot);
+        if (root) {
+          this.options.observed?.(snapshot, root);
+        }
+      },
       scan: async (control): Promise<import('../core/auditTypes.ts').AuditSnapshot> => {
         const adapter = this.app.vault.adapter as { getBasePath?: () => string };
         const vaultRoot = adapter.getBasePath?.();
@@ -222,8 +227,9 @@ export class LeafReportTab extends ItemView {
         return this.options.scans.run(
           control.statusScanMode === 'unfiltered' ? 'Unfiltered external folder status' : 'External folder status',
           async (scan) => {
-            // Keep the configured spelling for the report and pin the resolved root for later launches.
-            const root = this.options.inspectBinding ? await resolveExternalRootPath(externalRoot) : undefined;
+            // Keep the configured spelling for display. Pin this scan's root for observations and launches.
+            const root = await resolveExternalRootPath(externalRoot);
+            scan.signal.throwIfAborted();
             const snapshot = await scanAdoptionAudit(vaultRoot, externalRoot, {
               ...options,
               onProgress: (counts): void => {
@@ -232,9 +238,7 @@ export class LeafReportTab extends ItemView {
               },
               signal: scan.signal
             });
-            if (root) {
-              this.inspectionRoots.set(snapshot, root);
-            }
+            this.inspectionRoots.set(snapshot, root);
             return snapshot;
           },
           { cancellable: true, ...(control.signal ? { signal: control.signal } : {}) }
@@ -331,7 +335,7 @@ export class LeafReportTab extends ItemView {
     if (!previous) {
       return;
     }
-    const { snapshot: evidence } = await inspectAdoption({
+    const { inspectionPolicy, snapshot: evidence } = await inspectAdoption({
       externalRoot: previous.externalRoot,
       ignorePatterns: this.options.scanPatterns?.() ?? [],
       knownMarkerPaths: this.knownMarkerPaths(),
@@ -339,7 +343,7 @@ export class LeafReportTab extends ItemView {
       templatePatterns: this.options.templatePatterns?.() ?? [],
       vaultRoot: previous.vaultRoot
     });
-    await this.options.observed?.(evidence);
+    this.options.observed?.(evidence, inspectionPolicy.externalRoot);
     await this.session?.applyVerified({ ...previous, evidence, verifiedAt: evidence.finishedAt });
     this.retryChange = undefined;
     this.retryButton?.remove();

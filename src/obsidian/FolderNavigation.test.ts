@@ -24,6 +24,8 @@ import {
 
 import type { RecoveryActions } from './FolderNavigation.ts';
 
+import { auditFixture } from '../../test/support/auditFixture.ts';
+import { buildLeafReport } from '../core/leafReport.ts';
 import {
   DEFAULT_SETTINGS,
   navigationSettings
@@ -33,6 +35,7 @@ import {
   navigationFolderExists
 } from '../storage/boundExternalFolder.ts';
 import { scanExternalRoot } from '../storage/scanExternalRoot.ts';
+import { AuditSession } from '../ui/auditSession.ts';
 import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
 import { FolderLocations } from './FolderLocations.ts';
 import { FolderNavigation } from './FolderNavigation.ts';
@@ -192,6 +195,23 @@ describe('Open external folder', () => {
     expect(await readdir(folder)).toEqual(expect.arrayContaining(['Research', `${uuid}.exnf`]));
     expect(await readdir(competitor)).toEqual([]);
   });
+  it('explains a physically distinct competing child even when the two spellings normalize together', async () => {
+    const source = 'Alpha/Café.md';
+    const f = await fixture(source);
+    f.settings.showInheritedNotices = false;
+    const moved = await f.mark('Alpha/Café'.normalize('NFD'));
+    const competitor = path.join(f.root, 'Alpha', 'Café');
+    await mkdir(competitor, { recursive: true });
+    f.host.locations.checked(f.root, uuid, moved, true);
+    await f.nav.open(source);
+    expect(f.host.open.mock.calls).toEqual([[moved]]);
+    if ((await readdir(path.dirname(moved))).length === 2) {
+      expect(f.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(`${owner} owns the binding. ${competitor} also exists.`));
+    } else {
+      expect(f.notify).not.toHaveBeenCalled();
+    }
+    expect(f.scan).not.toHaveBeenCalled();
+  });
   it('launches before a slow child check, with optional routine notices', async () => {
     const source = 'Alpha/assets/Diagram.md';
     const f = await fixture(source);
@@ -341,6 +361,71 @@ describe('Open external folder', () => {
     await f.nav.open(child);
     expect(f.host.open.mock.calls).toEqual([[moved]]);
     expect(f.compare).toHaveBeenCalledTimes(2);
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it.each([uuid, other])('pairs all owners discovered after Status and rejects a shared row that lost %s', async (removed) => {
+    const f = await fixture();
+    const second = 'Alpha/Alpha.md';
+    f.notes.set(second, note(other));
+    const shared = await f.mark('Shared', other);
+    await f.nav.inspectBinding(f.root, shared, [{ notePath: second, uuid: other }]);
+    await f.mark('Shared');
+    f.host.locations = new FolderLocations(f.app);
+    expect(f.host.locations.known(f.root, uuid)).toEqual([]);
+    await f.nav.open(child);
+    const rows = f.compare.mock.calls[0]![2];
+    expect(rows.map((row) => row.text)).toEqual([
+      `${owner} · ${uuid} · See the verified locations below.`,
+      `${second} · ${other} · See the verified locations below.`,
+      `${owner}, ${second} → ${shared}`
+    ]);
+    expect(rows.flatMap((row) => row.actions.map((action) => action.label))).toEqual([`Open ${owner}`, `Open ${second}`, 'Inspect folder']);
+    expect(f.host.locations.known(f.root, uuid)).toEqual([shared]);
+    const inspect = rows[2]!.actions[0]!;
+    await inspect.run();
+    expect(f.notify).toHaveBeenCalledWith(expect.stringContaining(other));
+    await rm(path.join(shared, `${removed}.exnf`));
+    await expect(inspect.run()).rejects.toThrow('Marker changed');
+    expect(f.host.open.mock.calls).toEqual([[shared], [shared]]);
+    expect(f.scan).not.toHaveBeenCalled();
+    expect(f.write).not.toHaveBeenCalled();
+  });
+  it('shows the verified owner even if the folder was remembered only for a different owner', async () => {
+    const f = await fixture();
+    const second = 'Alpha/Alpha.md';
+    f.notes.set(second, note(other));
+    const folder = await f.mark('Reassigned');
+    f.host.locations.checked(f.root, other, folder, true);
+    await f.nav.open(child);
+    const rows = f.compare.mock.calls[0]![2];
+    expect(rows.filter((row) => row.text.includes(' → ')).map((row) => row.text)).toEqual([`${owner} → ${folder}`]);
+    const searches = rows.flatMap((row) => row.actions).filter((action) => action.closeOnSelect === true);
+    expect(searches.map((action) => action.label)).toEqual([`Find folder for ${second}`]);
+    expect(f.host.locations.known(f.root, other)).toEqual([]);
+    expect(f.host.locations.known(f.root, uuid)).toEqual([folder]);
+    expect(f.host.open).not.toHaveBeenCalled();
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it('keeps unchecked locations visible without offering to inspect them for either owner', async () => {
+    const f = await fixture();
+    const second = 'Alpha/Alpha.md';
+    f.notes.set(second, note(other));
+    const occupied = path.join(f.root, 'Alpha');
+    await writeFile(occupied, 'ordinary file');
+    const shared = await f.mark('Shared');
+    await f.mark('Shared', other);
+    await writeFile(path.join(shared, 'bad.exnf'), '');
+    await f.mark('');
+    f.host.locations.checked(f.root, uuid, f.root, true);
+    f.host.locations.checked(f.root, other, shared, true);
+    await f.nav.open(child);
+    const rows = f.compare.mock.calls[0]![2];
+    for (const folder of [occupied, shared, f.root]) {
+      expect(rows.find((row) => row.text.includes(`Unchecked: ${folder} ·`))?.actions).toEqual([]);
+    }
+    expect(rows.flatMap((row) => row.actions).filter((action) => action.closeOnSelect === true)).toHaveLength(2);
+    expect(f.host.locations.known(f.root, uuid)).toEqual([f.root, shared]);
+    expect(f.host.open).not.toHaveBeenCalled();
     expect(f.scan).not.toHaveBeenCalled();
   });
   it('does not silently follow one sanitized alias when two notes claim the same destination', async () => {
@@ -522,6 +607,45 @@ describe('Open external folder', () => {
     await f.nav.open(owner);
     expect(f.host.open.mock.calls).toEqual([[folder]]);
     expect(f.compare).not.toHaveBeenCalled();
+    expect(f.scan).not.toHaveBeenCalled();
+  });
+  it('remembers Status results for Open after restart only if report preparation completed', async () => {
+    const f = await fixture();
+    const moved = await f.mark('Moved');
+    const snapshot = auditFixture();
+    snapshot.externalRoot = f.root;
+    snapshot.external.rootPath = f.root;
+    snapshot.folders.push(moved);
+    snapshot.external.bindings.set(uuid, moved);
+    let cancel = true;
+    const session = new AuditSession({
+      analyze: async (scan): Promise<ReturnType<typeof buildLeafReport>> => buildLeafReport(scan),
+      mutationState: (): { active: boolean; activity: number; sequence: number } => ({ active: false, activity: 0, sequence: 0 }),
+      observed: (scan): void => {
+        f.host.locations.observed(scan.external, f.root);
+      },
+      scan: async (): Promise<typeof snapshot> => snapshot,
+      status: vi.fn(),
+      update: async (): Promise<void> => {
+        if (cancel) {
+          session.cancel();
+        }
+      }
+    });
+    await session.refresh('unfiltered');
+    expect(session.failure).toBeNull();
+    expect(session.snapshot).toBeUndefined();
+    f.host.locations = new FolderLocations(f.app);
+    await f.nav.open(child);
+    expect(f.host.open).not.toHaveBeenCalled();
+    expect(f.ask).toHaveBeenCalledOnce();
+    cancel = false;
+    await session.refresh('unfiltered');
+    expect(session.snapshot).toBe(snapshot);
+    f.host.locations = new FolderLocations(f.app);
+    await f.nav.open(child);
+    expect(f.host.open.mock.calls).toEqual([[moved]]);
+    expect(f.ask).toHaveBeenCalledOnce();
     expect(f.scan).not.toHaveBeenCalled();
   });
   it('retains known duplicate locations without choosing one even at the expected path', async () => {

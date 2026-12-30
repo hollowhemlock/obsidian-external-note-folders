@@ -1,4 +1,7 @@
-import type { WorkspaceLeaf } from 'obsidian';
+import type {
+  App,
+  WorkspaceLeaf
+} from 'obsidian';
 
 import path from 'node:path';
 import {
@@ -19,6 +22,7 @@ import { resolveExternalRootPath } from '../storage/boundExternalFolder.ts';
 import { scanExternalRoot } from '../storage/scanExternalRoot.ts';
 import { mountLeafReport } from '../ui/leafReportView.ts';
 import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
+import { FolderLocations } from './FolderLocations.ts';
 import { LeafReportTab } from './LeafReportTab.ts';
 
 vi.mock('../storage/auditScan.ts', () => ({ scanAdoptionAudit: vi.fn() }));
@@ -26,18 +30,23 @@ vi.mock('../storage/boundExternalFolder.ts', () => ({ resolveExternalRootPath: v
 vi.mock('../ui/leafReportView.ts', () => ({ mountLeafReport: vi.fn() }));
 
 const snapshot = auditFixture(2);
-const observed = vi.fn();
+const observed = vi.fn<NonNullable<LeafReportTabOptions['observed']>>();
+const mutationState = vi.fn<LeafReportTabOptions['mutationState']>();
 const busy = vi.fn();
 const status = vi.fn();
 const update = vi.fn();
 const hosts: LeafReportHost[] = [];
 
-function tab(scans: ExternalScanCoordinator, inspectBinding?: LeafReportTabOptions['inspectBinding']): LeafReportTab {
+function tab(
+  scans: ExternalScanCoordinator,
+  inspectBinding?: LeafReportTabOptions['inspectBinding'],
+  observe: NonNullable<LeafReportTabOptions['observed']> = observed
+): LeafReportTab {
   const view = new LeafReportTab({} as WorkspaceLeaf, {
     ...(inspectBinding ? { inspectBinding } : {}),
     externalRoot: (): string => snapshot.externalRoot,
-    mutationState: (): import('../ui/auditSession.ts').AuditMutationState => ({ active: false, activity: 0, sequence: 0 }),
-    observed,
+    mutationState,
+    observed: observe,
     scans
   });
   Object.assign(view, {
@@ -51,6 +60,8 @@ describe('shared scans across external folder status tabs', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     hosts.length = 0;
+    mutationState.mockReturnValue({ active: false, activity: 0, sequence: 0 });
+    vi.mocked(resolveExternalRootPath).mockResolvedValue(snapshot.externalRoot);
     vi.mocked(mountLeafReport).mockImplementation((_container, host) => {
       hosts.push(host);
       return { adopted: vi.fn(), dispose: vi.fn(), scanFailure: vi.fn(), status, update };
@@ -67,6 +78,7 @@ describe('shared scans across external folder status tabs', () => {
     const inspect = vi.fn<NonNullable<LeafReportTabOptions['inspectBinding']>>();
     const view = tab(new ExternalScanCoordinator(), inspect);
     await view.onOpen();
+    expect(observed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ externalRoot: snapshot.externalRoot }), root);
     const notes = [{ notePath: 'Folder.md', uuid: '11111111-1111-4111-8111-111111111111' }];
     const open = hosts[0]!.inspectBinding!;
     await open(path.join(snapshot.externalRoot, 'Moved'), notes);
@@ -88,7 +100,9 @@ describe('shared scans across external folder status tabs', () => {
       return snapshot;
     });
     const opened = first.onOpen();
-    expect(scans.active?.message).toContain('12 folders checked');
+    await vi.waitFor(() => {
+      expect(scans.active?.message).toContain('12 folders checked');
+    });
     await second.onOpen();
     expect(busy).toHaveBeenCalledWith(scans.active);
     expect(status).toHaveBeenLastCalledWith(expect.stringMatching(/12 folders.*Try again/u), false, 'scan');
@@ -106,8 +120,79 @@ describe('shared scans across external folder status tabs', () => {
     expect(observed).not.toHaveBeenCalled();
     await hosts[1]?.refresh?.();
     second.shutdown();
-    expect(observed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ externalRoot: snapshot.externalRoot }));
+    expect(observed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ externalRoot: snapshot.externalRoot }), snapshot.externalRoot);
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a cancelled Status update out of Open and repair locations after a restart (ADR-0025)', async () => {
+    const store = new Map<string, unknown>();
+    const app = {
+      loadLocalStorage: (key: string): unknown => store.get(key),
+      saveLocalStorage: (key: string, value: unknown): void => {
+        store.set(key, value);
+      }
+    } as unknown as App;
+    const locations = new FolderLocations(app);
+    const root = path.resolve('physical-root');
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const original = path.join(root, 'Original');
+    const next = structuredClone(snapshot);
+    next.external.bindings.set(uuid, next.folders[0]!);
+    locations.checked(root, uuid, original, true);
+    vi.mocked(resolveExternalRootPath).mockResolvedValue(root);
+    const view = tab(new ExternalScanCoordinator(), vi.fn(), (scan, physicalRoot) => {
+      locations.observed(scan.external, physicalRoot);
+    });
+    await view.onOpen();
+    vi.mocked(scanAdoptionAudit).mockResolvedValueOnce(next);
+    update.mockImplementationOnce(async () => {
+      hosts[0]!.cancel!();
+    });
+    await hosts[0]!.rescanUnfiltered!();
+    expect(status).toHaveBeenLastCalledWith('Scan cancelled. Previous results retained.', false, 'scan');
+    expect(locations.known(root, uuid)).toEqual([original]);
+    expect(locations.known(snapshot.externalRoot, uuid)).toEqual([]);
+    expect(new FolderLocations(app).knownForWrite(root, uuid, path.join(root, 'Target'))).toEqual([original]);
+    vi.mocked(scanAdoptionAudit).mockResolvedValueOnce(next);
+    await hosts[0]!.rescanUnfiltered!();
+    expect(new FolderLocations(app).known(root, uuid)).toEqual([original, path.join(root, 'folder-0')]);
+    view.shutdown();
+  });
+
+  it('discards a cancelled scan while resolving the device root', async () => {
+    const root = Promise.withResolvers<string>();
+    vi.mocked(resolveExternalRootPath).mockReturnValueOnce(root.promise);
+    const view = tab(new ExternalScanCoordinator(), vi.fn());
+    const opening = view.onOpen();
+    hosts[0]!.cancel!();
+    root.resolve(snapshot.externalRoot);
+    await opening;
+    expect(scanAdoptionAudit).not.toHaveBeenCalled();
+    expect(observed).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    view.shutdown();
+  });
+
+  it('retains a superseded scan under its own resolved root while keeping the previous report', async () => {
+    const firstRoot = path.resolve('first-root');
+    const nextRoot = path.resolve('next-root');
+    vi.mocked(resolveExternalRootPath).mockResolvedValueOnce(firstRoot).mockResolvedValueOnce(nextRoot);
+    const inspect = vi.fn<NonNullable<LeafReportTabOptions['inspectBinding']>>();
+    const view = tab(new ExternalScanCoordinator(), inspect);
+    await view.onOpen();
+    const next = structuredClone(snapshot);
+    const notes = [{ notePath: 'Folder.md', uuid: '11111111-1111-4111-8111-111111111111' }];
+    next.external.bindings.set(notes[0]!.uuid, next.folders[0]!);
+    vi.mocked(scanAdoptionAudit).mockImplementationOnce(async () => {
+      mutationState.mockReturnValue({ active: false, activity: 1, sequence: 1 });
+      return next;
+    });
+    await hosts[0]!.rescanUnfiltered!();
+    expect(observed).toHaveBeenLastCalledWith(next, nextRoot);
+    expect(update).toHaveBeenCalledOnce();
+    await hosts[0]!.inspectBinding!(snapshot.folders[0]!, notes);
+    expect(inspect).toHaveBeenCalledExactlyOnceWith(firstRoot, path.join(firstRoot, 'folder-0'), notes);
+    view.shutdown();
   });
 
   it('defers only required repair refreshes, retaining stale evidence and the original mode across tabs', async () => {
@@ -173,6 +258,9 @@ describe('shared scans across external folder status tabs', () => {
       return snapshot;
     });
     const opened = first.onOpen();
+    await vi.waitFor(() => {
+      expect(scanOptions?.signal).toBeDefined();
+    });
     await first.refreshAfterRepair();
     first.shutdown();
     expect(scanOptions?.signal?.aborted).toBe(true);
