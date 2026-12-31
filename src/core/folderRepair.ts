@@ -104,7 +104,7 @@ export function checkMoveCoverage(
     // A marker in a parent directory can reserve the entire branch.
     const location = issue.kind === 'marker' || issue.location.toLowerCase().endsWith('.exnf') ? path.dirname(issue.location) : issue.location;
     if (
-      auditIssueScope(scan, issue) === 'vault' || !path.isAbsolute(location) || !pathsOverlap(location, scan.externalRoot)
+      auditIssueScope(scan, issue) === 'vault' || !isBelowRoot(scan.externalRoot, location)
       || targets.some((target) => pathsOverlap(location, target))
     ) {
       throw new Error(`Unchecked evidence prevents this move: ${issue.location}. ${issue.reason}`);
@@ -130,4 +130,9 @@ export function repairBinding(scan: AuditSnapshot, folder: string): { note: stri
     throw new Error('Overlapping marked folders prevent repair.');
   }
   return { ...coverage, note: evidence.bindingNote, uuid: evidence.uuid };
+}
+
+function isBelowRoot(root: string, location: string): boolean {
+  const relative = path.relative(normalizePathForIdentity(root), normalizePathForIdentity(location));
+  return path.isAbsolute(location) && relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }

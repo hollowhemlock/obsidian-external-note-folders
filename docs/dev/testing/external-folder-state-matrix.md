@@ -522,6 +522,8 @@ now reflected in the coverage ledger.
 | Deferred refresh with changed roots or exclusions | Keep the report stale and require manual refresh | Session |
 | Known marker becomes malformed before adoption or either repair direction | Reject the affected preview, confirmation or resume until the marker can be checked again. | Controller and storage |
 | Either selected Status move with unrelated external read or Git failures | Offer both previews, warn about incomplete discovery and retain unchecked evidence. Allow confirmation through unrelated gaps. | Status UI, controller and core |
+| An unrelated note moves while another binding contains a skipped repository | Preserve the Git warning and block both moves for the affected binding until Git validation succeeds or the directory is confirmed absent. | Controller and session |
+| Either selected move at a drive or share root | Warn about an unrelated gap. Block an unchecked root or a path outside it. | Core |
 | Either move with an unchecked root, eligible vault, affected branch or remembered UUID location | Block before writes. Recheck both original paths on note move resume. | Controller and core |
 | Move blocked before rename | Allow resume after the conflict clears. Require inspection if rename was attempted. | Controller |
 | The selected directory is replaced after preview or before resume | Leave the replacement untouched for both new and existing note UUIDs. | Group adoption controller |

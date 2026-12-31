@@ -875,7 +875,9 @@ folder and the original note-derived path, including ancestors and descendants.
 It also checks remembered locations of this UUID. A read or repository failure
 on any of these branches blocks the move. Resolve the failure and refresh Status
 before retrying. The full move scan checks intentionally filtered directories
-directly. Failures elsewhere in the external root remain visible as warnings.
+directly. Failures elsewhere remain warnings even when the external root is a
+drive or network share. After a note move, Status retains a failed Git check
+until it can verify that directory with Git or confirm the directory is gone.
 The eligible vault must be readable to check ownership. Resuming a note move
 checks both original paths again.
 

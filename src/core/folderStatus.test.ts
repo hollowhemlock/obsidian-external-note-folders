@@ -20,8 +20,12 @@ import {
 } from './leafTree.ts';
 
 const UUID = '11111111-1111-4111-8111-111111111111';
-function fixture(notePath = 'Elsewhere.md'): { folder: string; scan: ReturnType<typeof auditFixture> } {
+function fixture(notePath = 'Elsewhere.md', externalRoot?: string): { folder: string; scan: ReturnType<typeof auditFixture> } {
   const scan = auditFixture();
+  if (externalRoot) {
+    scan.externalRoot = externalRoot;
+    scan.external.rootPath = externalRoot;
+  }
   const folder = path.join(scan.externalRoot, 'Folder');
   scan.folders.push(folder);
   scan.notes.push({ hasExnf: true, notePath: path.join(scan.vaultRoot, notePath), relativePath: notePath, status: 'valid', uuid: UUID, value: UUID });
@@ -413,9 +417,23 @@ describe('folder status evidence', () => {
     expect(buildExternalRepair(scan, folder, 0).rows[0]?.kind).toBe('move');
     expect(scan.issues).toHaveLength(1);
   });
+  it.each(process.platform === 'win32' ? ['D:/', '//server/share/'] : ['/'])('scopes gaps for both moves at filesystem root %s', (root) => {
+    const { folder, scan } = fixture('Elsewhere.md', path.resolve(root));
+    const location = path.join(scan.externalRoot, 'Other');
+    const note = { aliases: [], path: 'Elsewhere.md' };
+    scan.issues.push({ kind: 'directory', location, reason: 'Unreadable', scope: 'external', unchecked: true });
+    expect(checkMoveCoverage(scan, folder, note.path).warning).toContain(location);
+    expect(buildNoteRepair(scan, folder, note, 0, []).notePath).toBe('Folder.md');
+    expect(buildExternalRepair(scan, folder, 0).rows[0]?.kind).toBe('move');
+
+    scan.issues.push({ kind: 'directory', location: scan.externalRoot, reason: 'Unreadable', scope: 'external', unchecked: true });
+    expect(() => buildNoteRepair(scan, folder, note, 0, [])).toThrow(scan.externalRoot);
+    expect(() => buildExternalRepair(scan, folder, 0)).toThrow(scan.externalRoot);
+  });
   it.each(
     [
       ['', 'directory'],
+      ['../audit-external-sibling', 'directory'],
       ['Folder', 'directory'],
       ['Folder/Child', 'directory'],
       ['Archive', 'directory'],

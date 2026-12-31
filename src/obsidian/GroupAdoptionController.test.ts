@@ -40,6 +40,8 @@ import type { GroupAdoptionPlan } from '../core/groupAdoption.ts';
 import type { GroupAdoptionHost } from './GroupAdoptionController.ts';
 
 import { buildNoteRepair } from '../core/folderRepair.ts';
+import { buildLeafReport } from '../core/leafReport.ts';
+import { mergeVerifiedEvidence } from '../core/verifiedBindingChange.ts';
 import { Plugin } from '../Plugin.ts';
 import { inspectAdoption } from '../storage/adoptionInspection.ts';
 // eslint-disable-next-line import-x/no-namespace -- Observe the shared inspection boundary without replacing its implementation.
@@ -619,6 +621,39 @@ describe('folder adoption controller recovery', () => {
         }
       }
       expect(await f.controller.pending()).toEqual([]);
+    });
+
+    it('blocks a second move through a failed repository after an unrelated note moves', async () => {
+      const { f } = await driftedBinding();
+      const root = path.dirname(f.folder);
+      const second = path.join(root, 'Second');
+      const broken = path.join(second, 'broken-worktree');
+      const uuid = '22222222-2222-4222-8222-222222222222';
+      await f.addNote('SecondOld.md', `---\nexnf: ${uuid}\n---\n`);
+      await mkdir(broken, { recursive: true });
+      await writeFile(path.join(second, `${uuid}.exnf`), '');
+      await writeFile(path.join(broken, '.git'), 'gitdir: missing-metadata');
+      const status = await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'filtered' });
+      await expect(f.controller.repair(second, direction, status.issues)).rejects.toThrow(broken);
+
+      await f.controller.repair(f.folder, 'note', status.issues);
+      expect(confirmMove.disabled).toBe(false);
+      confirmMove.onclick?.();
+      await vi.waitFor(() => {
+        expect(f.completed).toHaveBeenCalledOnce();
+      });
+      const working = mergeVerifiedEvidence(status, f.completed.mock.calls[0]![0]);
+      expect(working.issues).toContainEqual(expect.objectContaining({ code: 'git-repository-unavailable', location: broken }));
+      expect(buildLeafReport(working).tree?.find((node) => node.folderPath === second)?.evidence?.confidence).toBe('provisional');
+      await expect(f.controller.repair(second, direction, working.issues)).rejects.toThrow(broken);
+      expect(f.renameFile).toHaveBeenCalledOnce();
+      expect(f.checkMove).not.toHaveBeenCalled();
+
+      await rename(path.join(broken, '.git'), path.join(broken, 'invalid-gitfile'));
+      await promisify(execFile)('git', ['init', broken]);
+      const verified = await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'filtered' });
+      const resolved = mergeVerifiedEvidence(working, { ...f.completed.mock.calls[0]![0], evidence: verified });
+      expect(resolved.issues.some((issue) => issue.code === 'git-repository-unavailable')).toBe(false);
     });
 
     it('warns and continues when an unrelated gap first appears at confirmation', async () => {
