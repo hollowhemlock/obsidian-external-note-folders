@@ -92,6 +92,15 @@ describe('shared leaf report integration', () => {
       });
     }
     const filtered = buildLeafReport(fixture);
+    fixture.issues.push({
+      code: 'git-repository-unavailable',
+      kind: 'directory',
+      scope: 'external',
+      location: path.join(fixture.externalRoot, 'broken-repository'),
+      reason: 'Git could not validate its metadata.',
+      unchecked: true
+    });
+    const skippedRepository = buildLeafReport(fixture);
     fixture.statusScanMode = 'unfiltered';
     fixture.issues = [];
     fixture.external.ignoredDirectories = [];
@@ -121,7 +130,7 @@ describe('shared leaf report integration', () => {
     const modelPath = resolveRepoPath('tmp/binding-health-models.json');
     const htmlPath = resolveRepoPath('tmp/binding-health-report.html');
     const { writeFile } = await import('node:fs/promises');
-    await writeFile(modelPath, JSON.stringify({ filtered, unfiltered, unreadable }));
+    await writeFile(modelPath, JSON.stringify({ filtered, skippedRepository, unfiltered, unreadable }));
     await writeFile(htmlPath, await buildAuditHtml(filtered));
     const result = evaluate(`(async()=>{
       const v=app.workspace.getLeavesOfType('${VIEW_TYPE}')[0].view;
@@ -137,7 +146,19 @@ describe('shared leaf report integration', () => {
       const neutral=el.querySelector('.leaf-scan-problems').hidden && el.querySelector('.leaf-coverage-notice').textContent.includes('Ignored folders are skipped');
       const exclusions=el.querySelector('[data-scan-category=exclusions]');
       const grouped=!exclusions.open && exclusions.textContent.includes('Git rule .gitignore:2: vendor/');
+      const movesDisabled=(disabled)=>['Move external folder to match note…','Move note to match external folder…']
+        .every(label=>button(label)?.disabled===disabled);
+      const canPreviewMoves=()=>movesDisabled(false) && details().textContent.includes('The scan has gaps.');
+      await v.report.update(models.skippedRepository);row('Drift').click();await wait();
+      const repositoryMoves=canPreviewMoves();
+      v.report.status('Scanning…',true,'scan');
+      const busyMoves=movesDisabled(true);
+      v.report.status('Scan complete.',false,'scan');
+      await v.report.update({...models.skippedRepository,stale:true});await wait();
+      const staleMoves=movesDisabled(true);
       await v.report.update(models.unfiltered);await wait();
+      const unreadableMoves=canPreviewMoves();
+      row('deck').click();await wait();
       const full=row('deck').dataset.tone==='healthy' && !el.querySelector('.leaf-coverage-notice').textContent.includes('Ignored folders') && el.querySelector('.leaf-scan-problems').textContent.includes('14 unreadable directories');
       const links=el.querySelector('[data-scan-category=links]');
       const paged=!links.open && links.querySelectorAll('p').length===50 && links.querySelector('summary').textContent.includes('803');
@@ -163,7 +184,7 @@ describe('shared leaf report integration', () => {
           await new Promise(r=>setTimeout(r,25));
         }
       } finally {frame.remove();}
-      return JSON.stringify({filtered,restricted,neutral,grouped,full,paged,nextPage,focused,conflicts,review,local,newDisclosure,offline});
+      return JSON.stringify({filtered,restricted,neutral,grouped,repositoryMoves,busyMoves,staleMoves,unreadableMoves,full,paged,nextPage,focused,conflicts,review,local,newDisclosure,offline});
     })()`);
     for (
       const key of [
@@ -171,6 +192,10 @@ describe('shared leaf report integration', () => {
         'restricted',
         'neutral',
         'grouped',
+        'repositoryMoves',
+        'busyMoves',
+        'staleMoves',
+        'unreadableMoves',
         'full',
         'paged',
         'nextPage',

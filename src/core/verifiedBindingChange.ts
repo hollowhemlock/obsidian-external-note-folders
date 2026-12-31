@@ -33,7 +33,10 @@ export function mergeVerifiedEvidence(baseline: AuditSnapshot, change: VerifiedB
   const checked = new Map(
     (fresh.checkedDirectories ?? []).map((directory) => [
       normalizePathForIdentity(directory.path),
-      new Set(directory.entries.map((entry) => normalizePathForIdentity(path.join(directory.path, entry))))
+      {
+        entries: new Set(directory.entries.map((entry) => normalizePathForIdentity(path.join(directory.path, entry)))),
+        gitChecked: directory.gitChecked
+      }
     ])
   );
   function absent(location: string): boolean {
@@ -48,7 +51,7 @@ export function mergeVerifiedEvidence(baseline: AuditSnapshot, change: VerifiedB
     let current = location;
     while (path.dirname(current) !== current) {
       const parent = path.dirname(current);
-      const entries = checked.get(normalizePathForIdentity(parent));
+      const entries = checked.get(normalizePathForIdentity(parent))?.entries;
       if (entries && !entries.has(normalizePathForIdentity(current))) {
         return true;
       }
@@ -73,11 +76,16 @@ export function mergeVerifiedEvidence(baseline: AuditSnapshot, change: VerifiedB
     ...fresh.markers.filter((marker) => marker.status !== 'unchecked-marker').map((marker) => normalizePathForIdentity(marker.markerPath))
   ]);
   const issues = [
-    ...baseline.issues.filter((issue) =>
-      !absent(issue.location)
-      && !checkedFiles.has(normalizePathForIdentity(issue.location))
-      && !checked.has(normalizePathForIdentity(issue.location))
-    ),
+    ...baseline.issues.filter((issue) => {
+      if (absent(issue.location)) {
+        return false;
+      }
+      const location = normalizePathForIdentity(issue.location);
+      if (issue.code === 'git-repository-unavailable') {
+        return !checked.get(location)?.gitChecked;
+      }
+      return !checkedFiles.has(location) && !checked.has(location);
+    }),
     ...fresh.issues.filter((issue) => baseline.statusScanMode !== 'unfiltered' || !issue.exclusionSource)
   ];
   const result: AuditSnapshot = structuredClone({

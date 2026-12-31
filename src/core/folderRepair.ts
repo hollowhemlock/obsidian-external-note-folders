@@ -1,3 +1,6 @@
+// eslint-disable-next-line import-x/no-nodejs-modules -- Pure path computation under ADR-0016.
+import path from 'node:path';
+
 import type { AuditSnapshot } from './auditTypes.ts';
 import type {
   AdoptionNoteChoice,
@@ -6,6 +9,7 @@ import type {
 } from './groupAdoption.ts';
 
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
+import { auditIssueScope } from './folderInspectionBuild.ts';
 import {
   buildGroupAdoptionPlan,
   pathsOverlap
@@ -72,22 +76,63 @@ export function buildNoteRepair(
     move: true,
     mutationSequence: sequence,
     note,
-    snapshot: { ...scan, markers: scan.markers.filter((marker) => !local.includes(marker)) },
+    snapshot: { ...binding.snapshot, markers: scan.markers.filter((marker) => !local.includes(marker)) },
     uuid: binding.uuid
   });
   return { ...plan, repair: true };
 }
-export function repairBinding(scan: AuditSnapshot, folder: string): { note: string; uuid: string } {
-  if (scan.issues.some((issue) => issue.unchecked)) {
-    throw new Error('Full checked coverage is required before repairing a binding.');
+/** Only the planner may discard unrelated gaps. Keep the original evidence for Status and verification. */
+export function checkMoveCoverage(
+  scan: AuditSnapshot,
+  folder: string,
+  sourceNote: string | undefined,
+  knownFolders: readonly string[] = []
+): { snapshot: AuditSnapshot; warning?: string } {
+  const rootError = scan.external.accessErrors[0];
+  if (rootError) {
+    throw new Error(`External root could not be checked: ${rootError.location}`);
   }
+  const targets = [folder, ...knownFolders];
+  if (sourceNote) {
+    targets.push(deriveExternalFolderPath(sourceNote, scan.externalRoot));
+  }
+  const gaps = new Set<string>();
+  for (const issue of scan.issues) {
+    if (!issue.unchecked) {
+      continue;
+    }
+    // A marker in a parent directory can reserve the entire branch.
+    const location = issue.kind === 'marker' || issue.location.toLowerCase().endsWith('.exnf') ? path.dirname(issue.location) : issue.location;
+    if (
+      auditIssueScope(scan, issue) === 'vault' || !isBelowRoot(scan.externalRoot, location)
+      || targets.some((target) => pathsOverlap(location, target))
+    ) {
+      throw new Error(`Unchecked evidence prevents this move: ${issue.location}. ${issue.reason}`);
+    }
+    gaps.add(issue.location);
+  }
+  if (!gaps.size) {
+    return { snapshot: scan };
+  }
+  return {
+    snapshot: { ...scan, issues: scan.issues.filter((issue) => !issue.unchecked) },
+    warning: `Unrelated scan gaps (${String(gaps.size)}) may hide other markers. First unchecked path: ${gaps.values().next().value ?? ''}`
+  };
+}
+export function repairBinding(scan: AuditSnapshot, folder: string): { note: string; snapshot: AuditSnapshot; uuid: string; warning?: string } {
   const node = buildLeafReport(scan).tree?.find((entry) => normalizePathForIdentity(entry.folderPath) === normalizePathForIdentity(folder));
   const evidence = node?.evidence;
+  const coverage = checkMoveCoverage(scan, folder, evidence?.bindingNote);
   if (!evidence?.bindingNote || !evidence.uuid || evidence.status !== 'Bound at different path') {
     throw new Error('A unique drifted binding is required.');
   }
   if (scan.markers.some((marker) => marker.folderPath !== folder && pathsOverlap(marker.folderPath, folder))) {
     throw new Error('Overlapping marked folders prevent repair.');
   }
-  return { note: evidence.bindingNote, uuid: evidence.uuid };
+  return { ...coverage, note: evidence.bindingNote, uuid: evidence.uuid };
+}
+
+function isBelowRoot(root: string, location: string): boolean {
+  const relative = path.relative(normalizePathForIdentity(root), normalizePathForIdentity(location));
+  return path.isAbsolute(location) && relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }

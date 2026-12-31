@@ -378,11 +378,11 @@ async function readNoteResult(
   }
 }
 
-function recordEnumeration(scan: AuditScan, directory: string, entries: { name: string }[]): void {
+function recordEnumeration(scan: AuditScan, directory: string, entries: { name: string }[], gitChecked = false): void {
   if (scan.work) {
     scan.work.directoriesEnumerated++;
   }
-  scan.checkedDirectories?.push({ entries: entries.map((entry) => entry.name), path: directory });
+  scan.checkedDirectories?.push({ entries: entries.map((entry) => entry.name), ...(gitChecked ? { gitChecked } : {}), path: directory });
 }
 
 function recordGitWork(scan: AuditScan, git: GitStatusIgnore | undefined): void {
@@ -543,7 +543,7 @@ async function walkEntries(
   repository: GitIgnoreRepository | null = null
 ): Promise<void> {
   const entries = await readdir(directory, { withFileTypes: true });
-  recordEnumeration(scan, directory, entries);
+  recordEnumeration(scan, directory, entries, !!git);
   if (
     scope === 'external'
     && entries.some((entry) => entry.name === '.git' && (entry.isDirectory() || entry.isFile()))

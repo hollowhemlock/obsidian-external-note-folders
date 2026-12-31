@@ -186,6 +186,11 @@ When marker, path, root-boundary, duplicate identity, malformed identity, or sta
 is ambiguous, mutating commands must block the affected operation or the whole command according to
 the relevant ADR.
 
+For either direction of a selected Status move, require readable vault ownership,
+the external root, both binding paths and their branches, and any remembered locations
+of that UUID. Warn about gaps elsewhere in the external tree. Keep the report provisional
+and preserve those gaps after the move.
+
 Warnings should be visible. Silent fallback is worse than asking the user to decide.
 
 References:

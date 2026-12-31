@@ -33,7 +33,8 @@ export interface AuditNote {
 export type AuditScan = AuditSnapshot;
 
 export interface AuditSnapshot {
-  checkedDirectories?: { entries: string[]; path: string }[];
+  /** A directory listing alone cannot resolve a failed Git metadata check. */
+  checkedDirectories?: { entries: string[]; gitChecked?: boolean; path: string }[];
   /** Successful directory enumerations; absence is established only by these entries. */
   confirmedAbsences?: string[];
   external: ExternalScanResult;

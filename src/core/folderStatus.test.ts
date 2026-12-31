@@ -9,7 +9,8 @@ import { auditFixture } from '../../test/support/auditFixture.ts';
 import { folderAttention } from './folderAttention.ts';
 import {
   buildExternalRepair,
-  buildNoteRepair
+  buildNoteRepair,
+  checkMoveCoverage
 } from './folderRepair.ts';
 import { folderStatusTable } from './folderStatusCsv.ts';
 import { buildLeafReport } from './leafReport.ts';
@@ -19,8 +20,12 @@ import {
 } from './leafTree.ts';
 
 const UUID = '11111111-1111-4111-8111-111111111111';
-function fixture(notePath = 'Elsewhere.md'): { folder: string; scan: ReturnType<typeof auditFixture> } {
+function fixture(notePath = 'Elsewhere.md', externalRoot?: string): { folder: string; scan: ReturnType<typeof auditFixture> } {
   const scan = auditFixture();
+  if (externalRoot) {
+    scan.externalRoot = externalRoot;
+    scan.external.rootPath = externalRoot;
+  }
   const folder = path.join(scan.externalRoot, 'Folder');
   scan.folders.push(folder);
   scan.notes.push({ hasExnf: true, notePath: path.join(scan.vaultRoot, notePath), relativePath: notePath, status: 'valid', uuid: UUID, value: UUID });
@@ -396,12 +401,64 @@ describe('folder status evidence', () => {
     expect(child?.evidence).toMatchObject({ marker: 'absent', status: 'Inside a marked folder', yaml: 'absent' });
     expect(child?.evidence?.candidates).toHaveLength(1);
   });
-  it('marks uniqueness provisional and blocks repair after excluded evidence', () => {
+  it('keeps unrelated gaps provisional and visible while allowing both selected moves', () => {
     const { folder, scan } = fixture();
-    scan.issues.push({ location: path.join(scan.externalRoot, 'ignored'), reason: 'Excluded', scope: 'external', unchecked: true });
+    scan.issues.push({
+      exclusionSource: 'settings',
+      kind: 'directory',
+      location: path.join(scan.externalRoot, 'ignored'),
+      reason: 'Excluded',
+      scope: 'external',
+      unchecked: true
+    });
     expect(buildLeafReport(scan).tree?.find((row) => row.folderPath === folder)?.evidence?.confidence).toBe('provisional');
-    expect(() => buildNoteRepair(scan, folder, { aliases: [], path: 'Elsewhere.md' }, 0, [])).toThrow('coverage');
-    expect(() => buildExternalRepair(scan, folder, 0)).toThrow('coverage');
+    expect(checkMoveCoverage(scan, folder, 'Elsewhere.md').warning).toContain(path.join(scan.externalRoot, 'ignored'));
+    expect(buildNoteRepair(scan, folder, { aliases: [], path: 'Elsewhere.md' }, 0, []).notePath).toBe('Folder.md');
+    expect(buildExternalRepair(scan, folder, 0).rows[0]?.kind).toBe('move');
+    expect(scan.issues).toHaveLength(1);
+  });
+  it.each(process.platform === 'win32' ? ['D:/', '//server/share/'] : ['/'])('scopes gaps for both moves at filesystem root %s', (root) => {
+    const { folder, scan } = fixture('Elsewhere.md', path.resolve(root));
+    const location = path.join(scan.externalRoot, 'Other');
+    const note = { aliases: [], path: 'Elsewhere.md' };
+    scan.issues.push({ kind: 'directory', location, reason: 'Unreadable', scope: 'external', unchecked: true });
+    expect(checkMoveCoverage(scan, folder, note.path).warning).toContain(location);
+    expect(buildNoteRepair(scan, folder, note, 0, []).notePath).toBe('Folder.md');
+    expect(buildExternalRepair(scan, folder, 0).rows[0]?.kind).toBe('move');
+
+    scan.issues.push({ kind: 'directory', location: scan.externalRoot, reason: 'Unreadable', scope: 'external', unchecked: true });
+    expect(() => buildNoteRepair(scan, folder, note, 0, [])).toThrow(scan.externalRoot);
+    expect(() => buildExternalRepair(scan, folder, 0)).toThrow(scan.externalRoot);
+  });
+  it.each(
+    [
+      ['', 'directory'],
+      ['../audit-external-sibling', 'directory'],
+      ['Folder', 'directory'],
+      ['Folder/Child', 'directory'],
+      ['Archive', 'directory'],
+      ['Archive/.exnf', 'marker'],
+      ['Archive/Elsewhere', 'directory'],
+      ['Archive/Elsewhere/Child', 'link'],
+      ['Other.md', 'note']
+    ] as const
+  )('blocks either move for incomplete evidence at %s (%s)', (relative, kind) => {
+    const note = 'Archive/Elsewhere.md';
+    const { folder, scan } = fixture(note);
+    const location = path.resolve(kind === 'note' ? scan.vaultRoot : scan.externalRoot, relative);
+    scan.issues.push({ kind, location, reason: 'Unavailable', unchecked: true });
+    expect(() => buildNoteRepair(scan, folder, { aliases: [], path: note }, 0, [])).toThrow(location);
+    expect(() => buildExternalRepair(scan, folder, 0)).toThrow(location);
+  });
+  it('requires coverage of remembered copies and the configured root even for a locally checked binding', () => {
+    const { folder, scan } = fixture();
+    const location = path.join(scan.externalRoot, 'Archive');
+    scan.issues.push({ code: 'git-repository-unavailable', kind: 'directory', location, reason: 'Invalid gitfile', unchecked: true });
+    expect(() => checkMoveCoverage(scan, folder, 'Elsewhere.md', [path.join(location, 'Copy')])).toThrow(location);
+    expect(checkMoveCoverage(scan, folder, 'Elsewhere.md', [`${location}-old`]).warning).toContain(location);
+    scan.external.accessErrors.push({ location: scan.externalRoot, message: 'Unreadable' });
+    expect(() => buildNoteRepair(scan, folder, { aliases: [], path: 'Elsewhere.md' }, 0, [])).toThrow(scan.externalRoot);
+    expect(() => buildExternalRepair(scan, folder, 0)).toThrow(scan.externalRoot);
   });
   it('scopes external moves to the selected binding and rejects occupied destinations', () => {
     const { folder, scan } = fixture();

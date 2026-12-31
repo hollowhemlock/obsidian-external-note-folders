@@ -311,6 +311,28 @@ describe('audit tab session', () => {
     expect(session.snapshot).toBe(snapshot);
     expect(host.status).toHaveBeenLastCalledWith('Scan cancelled. Previous results retained.', false);
   });
+  it('clears a retained Git failure when the parent listing confirms the repository is gone', async () => {
+    const { session, snapshot } = fixture();
+    snapshot.statusScanMode = 'filtered';
+    const location = path.join(snapshot.externalRoot, 'Other');
+    snapshot.folders.push(location);
+    snapshot.issues.push({ code: 'git-repository-unavailable', kind: 'directory', location, reason: 'Invalid gitfile', scope: 'external', unchecked: true });
+    await session.refresh();
+    const change = completedChange(snapshot);
+    change.evidence.issues = [];
+    change.evidence.statusScanMode = 'unfiltered';
+    change.evidence.checkedDirectories!.push({ entries: ['.git'], path: location });
+    await session.applyVerified(change);
+    expect(session.workingSnapshot?.issues).toEqual(snapshot.issues);
+
+    const next = structuredClone(change);
+    next.operationId = 'second';
+    next.evidence.folders = next.evidence.folders.filter((folder) => folder !== location);
+    next.evidence.checkedDirectories = [{ entries: ['folder-0'], path: snapshot.externalRoot }];
+    await session.applyVerified(next);
+    expect(session.workingSnapshot?.issues).toEqual([]);
+    expect(session.snapshot?.issues).toHaveLength(1);
+  });
   it('publishes a new snapshot with repository warnings after a previous completed scan', async () => {
     const { host, session, snapshot } = fixture();
     await session.refresh();

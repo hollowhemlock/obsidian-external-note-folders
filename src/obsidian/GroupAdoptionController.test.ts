@@ -40,6 +40,8 @@ import type { GroupAdoptionPlan } from '../core/groupAdoption.ts';
 import type { GroupAdoptionHost } from './GroupAdoptionController.ts';
 
 import { buildNoteRepair } from '../core/folderRepair.ts';
+import { buildLeafReport } from '../core/leafReport.ts';
+import { mergeVerifiedEvidence } from '../core/verifiedBindingChange.ts';
 import { Plugin } from '../Plugin.ts';
 import { inspectAdoption } from '../storage/adoptionInspection.ts';
 // eslint-disable-next-line import-x/no-namespace -- Observe the shared inspection boundary without replacing its implementation.
@@ -57,20 +59,27 @@ import { GroupAdoptionController } from './GroupAdoptionController.ts';
 import { checkSetupAdoption } from './setupAdoption.ts';
 
 const moveMessage = vi.hoisted(() => vi.fn());
+const moveNotice = vi.hoisted(() => vi.fn());
 const confirmMove = vi.hoisted(() => ({ disabled: false, onclick: undefined as (() => void) | undefined }));
 vi.mock('obsidian', async (importOriginal) => ({
   ...await importOriginal<typeof import('obsidian')>(),
   Modal: class {
+    public close = vi.fn();
     public contentEl = {
       createDiv: (): unknown => ({ empty: vi.fn() }),
-      createEl: (_tag: string, options?: { text: string }): unknown =>
-        options?.text === 'Confirm move' ? confirmMove : { createEl: vi.fn(), empty: vi.fn(), setText: moveMessage },
+      createEl: (tag: string, options?: { text: string }): unknown => {
+        if (tag === 'p' && options?.text) {
+          moveMessage(options.text);
+        }
+        return options?.text === 'Confirm move' ? confirmMove : { createEl: vi.fn(), empty: vi.fn(), setText: moveMessage };
+      },
       querySelectorAll: (): never[] => []
     };
 
     public open = vi.fn();
     public titleEl = { setText: vi.fn() };
   },
+  Notice: moveNotice,
   parseYaml: (text: string): unknown => parse(text)
 }));
 
@@ -553,6 +562,163 @@ describe('folder adoption controller recovery', () => {
     expect(await f.controller.pending()).toEqual([]);
   });
 
+  async function driftedBinding(): Promise<{ content: string; f: ReturnType<typeof createFixture>; marker: string }> {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    const marker = `${uuid}.exnf`;
+    await f.addNote('Old.md', content);
+    await writeFile(path.join(f.folder, marker), 'Original');
+    confirmMove.disabled = false;
+    confirmMove.onclick = undefined;
+    moveMessage.mockClear();
+    moveNotice.mockClear();
+    return { content, f, marker };
+  }
+
+  function unreadableDirectory(location: string): (snapshot: AuditSnapshot) => void {
+    return (snapshot) => {
+      const reason = 'Directory could not be read.';
+      snapshot.issues.push({ kind: 'directory', location, reason, scope: 'external', unchecked: true });
+      snapshot.external.skippedDirectories.push({ location, message: reason });
+    };
+  }
+
+  describe.each(['external', 'note'] as const)('selected %s move', (direction) => {
+    it.each(['read', 'repository'])('warns about an unrelated %s failure and completes the confirmed move', async (failure) => {
+      const { content, f, marker } = await driftedBinding();
+      const root = path.dirname(f.folder);
+      const unrelated = path.join(root, 'Group-backup');
+      await mkdir(unrelated);
+      if (failure === 'repository') {
+        await writeFile(path.join(unrelated, '.git'), 'gitdir: missing-metadata');
+        const status = await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'filtered' });
+        expect(status.issues).toContainEqual(expect.objectContaining({ code: 'git-repository-unavailable', location: unrelated }));
+        await f.controller.repair(f.folder, direction, status.issues);
+      } else {
+        f.observed.mockImplementation(unreadableDirectory(unrelated));
+        await f.controller.repair(f.folder, direction);
+      }
+      expect(moveMessage).toHaveBeenCalledWith(expect.stringMatching(/scan gap/iu));
+      expect(confirmMove.disabled).toBe(false);
+      expect(f.renameFile).not.toHaveBeenCalled();
+      expect(await readFile(path.join(f.folder, marker), 'utf8')).toBe('Original');
+      confirmMove.onclick?.();
+      if (direction === 'external') {
+        await vi.waitFor(() => {
+          expect(f.refresh).toHaveBeenCalledExactlyOnceWith(false, false);
+        });
+        expect(await readFile(path.join(root, 'Old', marker), 'utf8')).toBe('Original');
+        expect(await readFile(f.absolute('Old.md'), 'utf8')).toBe(content);
+      } else {
+        await vi.waitFor(() => {
+          expect(f.completed).toHaveBeenCalledOnce();
+        });
+        expect(await readFile(f.absolute('Group.md'), 'utf8')).toContain(path.basename(marker, '.exnf'));
+        expect(await readFile(path.join(f.folder, marker), 'utf8')).toBe('Original');
+        if (failure === 'read') {
+          expect(f.completed.mock.calls[0]?.[0].evidence.issues).toContainEqual(expect.objectContaining({ location: unrelated, unchecked: true }));
+        }
+      }
+      expect(await f.controller.pending()).toEqual([]);
+    });
+
+    it('blocks a second move through a failed repository after an unrelated note moves', async () => {
+      const { f } = await driftedBinding();
+      const root = path.dirname(f.folder);
+      const second = path.join(root, 'Second');
+      const broken = path.join(second, 'broken-worktree');
+      const uuid = '22222222-2222-4222-8222-222222222222';
+      await f.addNote('SecondOld.md', `---\nexnf: ${uuid}\n---\n`);
+      await mkdir(broken, { recursive: true });
+      await writeFile(path.join(second, `${uuid}.exnf`), '');
+      await writeFile(path.join(broken, '.git'), 'gitdir: missing-metadata');
+      const status = await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'filtered' });
+      await expect(f.controller.repair(second, direction, status.issues)).rejects.toThrow(broken);
+
+      await f.controller.repair(f.folder, 'note', status.issues);
+      expect(confirmMove.disabled).toBe(false);
+      confirmMove.onclick?.();
+      await vi.waitFor(() => {
+        expect(f.completed).toHaveBeenCalledOnce();
+      });
+      const working = mergeVerifiedEvidence(status, f.completed.mock.calls[0]![0]);
+      expect(working.issues).toContainEqual(expect.objectContaining({ code: 'git-repository-unavailable', location: broken }));
+      expect(buildLeafReport(working).tree?.find((node) => node.folderPath === second)?.evidence?.confidence).toBe('provisional');
+      await expect(f.controller.repair(second, direction, working.issues)).rejects.toThrow(broken);
+      expect(f.renameFile).toHaveBeenCalledOnce();
+      expect(f.checkMove).not.toHaveBeenCalled();
+
+      await rename(path.join(broken, '.git'), path.join(broken, 'invalid-gitfile'));
+      await promisify(execFile)('git', ['init', broken]);
+      const verified = await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'filtered' });
+      const resolved = mergeVerifiedEvidence(working, { ...f.completed.mock.calls[0]![0], evidence: verified });
+      expect(resolved.issues.some((issue) => issue.code === 'git-repository-unavailable')).toBe(false);
+    });
+
+    it('warns and continues when an unrelated gap first appears at confirmation', async () => {
+      const { f } = await driftedBinding();
+      await f.controller.repair(f.folder, direction);
+      const gap = path.join(path.dirname(f.folder), 'Unrelated');
+      f.observed.mockImplementation(unreadableDirectory(gap));
+      confirmMove.onclick?.();
+      await vi.waitFor(() => {
+        expect(direction === 'external' ? f.refresh : f.completed).toHaveBeenCalledOnce();
+      });
+      expect(moveNotice).toHaveBeenCalledWith(expect.stringContaining(gap));
+    });
+
+    it('blocks a failed Status repository check covering a remembered UUID copy', async () => {
+      const { f, marker } = await driftedBinding();
+      const root = path.dirname(f.folder);
+      const location = path.join(root, 'Archive');
+      f.knownFolders.mockReturnValue([path.join(location, 'Copy')]);
+      await expect(f.controller.repair(f.folder, direction, [
+        { code: 'git-repository-unavailable', kind: 'directory', location, reason: 'Invalid gitfile', scope: 'external', unchecked: true }
+      ])).rejects.toThrow(location);
+      expect(f.knownFolders).toHaveBeenCalledWith(root, path.basename(marker, '.exnf'));
+      expect(confirmMove.onclick).toBeUndefined();
+    });
+
+    it('refuses a new scan gap beneath the selected folder at confirmation', async () => {
+      const { content, f, marker } = await driftedBinding();
+      await f.controller.repair(f.folder, direction);
+      expect(confirmMove.disabled).toBe(false);
+      const blocked = path.join(f.folder, 'Unreadable');
+      f.observed.mockImplementation(unreadableDirectory(blocked));
+      confirmMove.onclick?.();
+      await vi.waitFor(() => {
+        expect(moveMessage).toHaveBeenCalledWith(expect.stringContaining(blocked));
+      });
+      expect(f.processFrontMatter).not.toHaveBeenCalled();
+      expect(f.renameFile).not.toHaveBeenCalled();
+      expect(f.checkMove).not.toHaveBeenCalled();
+      expect(await readFile(path.join(f.folder, marker), 'utf8')).toBe('Original');
+      expect(await readFile(f.absolute('Old.md'), 'utf8')).toBe(content);
+      expect(await f.controller.pending()).toEqual([]);
+    });
+  });
+
+  it('protects the original note path during recovery and resumes through unrelated gaps', async () => {
+    const { content, f, marker } = await driftedBinding();
+    const root = path.dirname(f.folder);
+    const scan = await scanAdoptionAudit(f.absolute(''), root);
+    const plan = buildNoteRepair(scan, f.folder, { aliases: [], path: 'Old.md' }, 0, []);
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), plan, content);
+    const blocked = path.join(root, 'Old', 'Unreadable');
+    f.observed.mockImplementationOnce(unreadableDirectory(blocked));
+    await expect(f.controller.resume(file)).rejects.toThrow(blocked);
+    expect((await readGroupJournal(file)).stage).toBe('marker');
+    expect(f.processFrontMatter).not.toHaveBeenCalled();
+    expect(f.renameFile).not.toHaveBeenCalled();
+
+    f.observed.mockImplementation(unreadableDirectory(path.join(root, 'Other')));
+    await f.controller.resume(file);
+    expect((await readGroupJournal(file)).stage).toBe('complete');
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(await readFile(path.join(f.folder, marker), 'utf8')).toBe('Original');
+  });
+
   it('never recreates a missing marker when resuming a note-only repair', async () => {
     const f = await fixture();
     const uuid = '11111111-1111-4111-8111-111111111111';
@@ -1018,6 +1184,7 @@ function createFixture(root: string): {
   controller: GroupAdoptionController;
   create: ReturnType<typeof vi.fn<(relative: string, content: string) => Promise<TFile>>>;
   folder: string;
+  knownFolders: ReturnType<typeof vi.fn<NonNullable<GroupAdoptionHost['knownFolders']>>>;
   observed: ReturnType<typeof vi.fn<NonNullable<GroupAdoptionHost['observed']>>>;
   prepare: (source: null | string) => Promise<{ file: string; plan: GroupAdoptionPlan }>;
   processFrontMatter: ReturnType<typeof vi.fn<(file: TFile, update: (metadata: Record<string, unknown>) => void) => Promise<void>>>;
@@ -1076,6 +1243,7 @@ function createFixture(root: string): {
   const scans = new ExternalScanCoordinator();
   const assertNoKnownConflict = vi.fn<NonNullable<GroupAdoptionHost['assertNoKnownConflict']>>().mockResolvedValue(undefined);
   const checkMove = vi.fn<NonNullable<GroupAdoptionHost['checkMove']>>().mockResolvedValue(undefined);
+  const knownFolders = vi.fn<NonNullable<GroupAdoptionHost['knownFolders']>>().mockReturnValue([]);
   const observed = vi.fn<NonNullable<GroupAdoptionHost['observed']>>();
   const refresh = vi.fn<(mutating: boolean, scanning: boolean) => void>();
   let mutating = false;
@@ -1085,6 +1253,7 @@ function createFixture(root: string): {
     changed: vi.fn<() => void>(),
     checkMove,
     completed,
+    knownFolders,
     mutate: async (operation): Promise<void> => {
       mutating = true;
       try {
@@ -1120,6 +1289,7 @@ function createFixture(root: string): {
     controller,
     create,
     folder,
+    knownFolders,
     observed,
     prepare,
     processFrontMatter,
