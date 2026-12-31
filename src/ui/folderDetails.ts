@@ -377,14 +377,10 @@ export function renderFolderDetails(parent: HTMLElement, node: LeafTreeNode, opt
     }
   }
   function renderRepairActions(stale: boolean, target: HTMLElement): void {
-    if (host.repair && hasObservedBinding(node) && node.evidence?.status === 'Bound at different path' && node.evidence.confidence !== 'checked') {
-      reportElement(
-        target,
-        'p',
-        'Moving this binding requires complete checked coverage. Current scan gaps prevent offering a move; they do not change the observed UUID match.'
-      );
-    }
-    if (host.repair && node.evidence?.status === 'Bound at different path' && node.evidence.confidence === 'checked') {
+    if (host.repair && hasObservedBinding(node) && node.evidence?.status === 'Bound at different path') {
+      if (node.evidence.confidence === 'provisional') {
+        reportElement(target, 'p', 'The scan has gaps. Preview rechecks both paths and the UUID. Unrelated gaps won’t block the move.');
+      }
       for (const direction of ['external', 'note'] as const) {
         const label = direction === 'external' ? 'Move external folder to match note…' : 'Move note to match external folder…';
         const repair = button(target, label, () => host.repair?.(node.folderPath, direction));

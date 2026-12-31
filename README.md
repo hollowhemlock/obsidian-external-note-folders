@@ -47,9 +47,11 @@ physical directory. If the directory changes after preview, review it again.
 Do not assign a replacement UUID. If an operation was
 interrupted, choose **Review pending operation** before trying another change.
 
-Path-drift moves retain stricter checks: incomplete scan coverage can disable a
-move even when the note and local marker match. The scoped adoption and missing-marker
-repair policies do not authorize moving an existing binding. Reconcile checks
+For a drifted binding, **External folder status** offers both move previews
+even when unrelated external directories could not be checked. The preview
+warns that those gaps could hide other markers. A gap affecting either path,
+a remembered copy of the UUID, the external root or eligible vault notes still
+blocks the move. Reconcile checks
 both paths, their ancestors and included descendants at confirmation and
 before each rename. It checks vault ownership and remembered copies again
 for each move. If ownership changes, EXNF skips that move and can continue
@@ -865,10 +867,19 @@ export pins one report revision when invoked, even while its destination dialog 
 open. Summaries preserve the original scan scope/time and list later verification.
 Raw forensic audit exports continue to describe the original completed scan.
 
-For a drifted binding with complete checked coverage, selected-folder details offer **Move external folder
-to match note** or **Move note to match external folder**. Both require a preview
-and explicit confirmation, fresh full scans, safe destinations, and mutation-lock
-checks. Folder moves include their subtree. Note moves relocate only the selected
+For a drifted binding, select **Move external folder to match note** or
+**Move note to match external folder**. Both require a preview, explicit
+confirmation, fresh scans of both roots, safe destinations and the mutation lock.
+A provisional report can still offer both previews. EXNF checks the marked
+folder and the original note-derived path, including ancestors and descendants.
+It also checks remembered locations of this UUID. A read or repository failure
+on any of these branches blocks the move. Resolve the failure and refresh Status
+before retrying. The full move scan checks intentionally filtered directories
+directly. Failures elsewhere in the external root remain visible as warnings.
+The eligible vault must be readable to check ownership. Resuming a note move
+checks both original paths again.
+
+Folder moves include their subtree. Note moves relocate only the selected
 Markdown file to the chosen beside-folder or inside-folder path, preserve its UUID, and use
 Obsidian link updates and alias preservation. Legacy markers must be migrated
 before a note move. Neither direction overwrites occupied destinations.
@@ -965,7 +976,7 @@ overlapping a mutation cannot replace newer verified results. If presentation fa
 a completed adoption is not repeated. Pending writes retain recovery controls.
 Standalone HTML presents the supplied working revision with no adoption controls. Single-folder writes avoid creating unwanted notes, but
 safety checks for reuse of an existing UUID still require full-root scans. Imported
-restoration, bulk exact adoption, and reconcile/move checks remain unchanged. Missing-folder
+restoration, bulk exact adoption, and bulk Reconcile retain their own checks. Missing-folder
 setup retains its targeted fast path; exact missing-marker repair uses its separate workflow.
 
 The tab labels its scope **Physical audit — scan and template exclusions are disclosed below**.

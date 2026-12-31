@@ -7,7 +7,10 @@ import {
   TFile
 } from 'obsidian';
 
-import type { AuditSnapshot } from '../core/auditTypes.ts';
+import type {
+  AuditIssue,
+  AuditSnapshot
+} from '../core/auditTypes.ts';
 import type { LeafRow } from '../core/leafQuery.ts';
 import type { VerifiedBindingChange } from '../core/verifiedBindingChange.ts';
 import type { AuditMutationState } from '../ui/auditSession.ts';
@@ -53,7 +56,7 @@ export interface LeafReportTabOptions {
   openTemplateSettings?: () => void;
   pending?: () => Promise<number>;
   pendingRepairs?: () => Promise<{ targetPath: string }[]>;
-  repair?: (folder: string, direction: 'external' | 'note') => Promise<void>;
+  repair?: (folder: string, direction: 'external' | 'note', statusIssues: readonly AuditIssue[]) => Promise<void>;
   resume?: () => Promise<void>;
   scanPatterns?: () => string[];
   scans: ExternalScanCoordinator;
@@ -146,7 +149,12 @@ export class LeafReportTab extends ItemView {
         : {}),
       ...(this.options.adopt ? { adopt: this.options.adopt } : {}),
       ...(this.options.resume ? { resume: this.options.resume } : {}),
-      ...(this.options.repair ? { repair: this.options.repair } : {}),
+      ...(this.options.repair
+        ? {
+          repair: async (folder: string, direction: 'external' | 'note'): Promise<void> =>
+            this.options.repair?.(folder, direction, this.session?.workingSnapshot?.issues ?? [])
+        }
+        : {}),
       ...(this.options.openTemplateSettings ? { openTemplateSettings: this.options.openTemplateSettings } : {}),
       cancel: () => this.session?.cancel(),
       copy: async (text) => navigator.clipboard.writeText(text),

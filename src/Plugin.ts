@@ -247,6 +247,7 @@ export class Plugin extends ObsidianPlugin {
           })
         );
       },
+      knownFolders: (root, uuid): string[] => this.locations.known(root, uuid),
       mutate: async (operation): Promise<void> => {
         if (this.isMutationInProgress) {
           throw new Error('Another mutation is running. Try again when it finishes.');
@@ -294,7 +295,7 @@ export class Plugin extends ObsidianPlugin {
         pending: async (): Promise<number> =>
           ((await this.groupAdoption?.pending())?.length ?? 0) + (await listIncompleteSetupJournals(this.getSetupJournalRootPath())).length,
         pendingRepairs: async (): Promise<({ journalPath: string } & SetupJournal)[]> => listIncompleteSetupJournals(this.getSetupJournalRootPath()),
-        repair: async (folder, direction): Promise<void> => this.groupAdoption?.repair(folder, direction),
+        repair: async (folder, direction, issues): Promise<void> => this.groupAdoption?.repair(folder, direction, issues),
         resume: async (): Promise<void> => this.reviewPendingFolderOperations(),
         scanPatterns: (): string[] => [...this.settings.externalRootIgnorePatterns],
         scans: this.scans,

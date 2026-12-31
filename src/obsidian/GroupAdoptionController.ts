@@ -10,7 +10,10 @@ import {
 } from 'obsidian';
 
 import type { AdoptionInspectionPolicy } from '../core/adoptionPolicy.ts';
-import type { AuditSnapshot } from '../core/auditTypes.ts';
+import type {
+  AuditIssue,
+  AuditSnapshot
+} from '../core/auditTypes.ts';
 import type {
   AdoptionNoteChoice,
   GroupAdoptionPlan,
@@ -22,10 +25,14 @@ import type { NoteResult } from '../storage/auditScan.ts';
 import type { GroupAdoptionJournal } from '../storage/groupAdoptionJournal.ts';
 import type { ExternalScanControl } from './ExternalScanCoordinator.ts';
 
-import { sameAdoptionScope } from '../core/adoptionPolicy.ts';
+import {
+  isIntentionalExclusion,
+  sameAdoptionScope
+} from '../core/adoptionPolicy.ts';
 import {
   buildExternalRepair,
   buildNoteRepair,
+  checkMoveCoverage,
   repairBinding
 } from '../core/folderRepair.ts';
 import { getExnfFrontmatterValue } from '../core/frontmatter.ts';
@@ -81,6 +88,7 @@ export interface GroupAdoptionHost {
   changed: (folder: string, note: null | string) => void;
   checkMove?: (row: ReconcileMoveRow, markers: readonly string[]) => Promise<void>;
   completed?: (change: VerifiedBindingChange) => Promise<void> | void;
+  knownFolders?: (root: string, uuid: string) => string[];
   mutate: (operation: () => Promise<void>) => Promise<void>;
   observed?: (snapshot: AuditSnapshot) => Promise<void> | void;
   observedMarker?: (root: string, uuid: string, folder: string) => void;
@@ -153,7 +161,7 @@ export class GroupAdoptionController {
     this.dialogs.clear();
   }
 
-  public async execute(plan: GroupAdoptionPlan, content: null | string): Promise<void> {
+  public async execute(plan: GroupAdoptionPlan, content: null | string, previewWarning?: string): Promise<void> {
     await this.mutate(!!plan.inspectionPolicy, async (control) => {
       await this.host.assertNoPending?.(plan.folderPath);
       await this.host.assertNoPending?.(plan.expectedFolder);
@@ -194,6 +202,7 @@ export class GroupAdoptionController {
       if (JSON.stringify(fresh) !== JSON.stringify(confirmed)) {
         throw new Error('Folder, settings, or note evidence changed. Preview again.');
       }
+      await this.checkNoteMoveGaps(snapshot, plan, previewWarning);
       await this.assertDestination(plan);
       if (this.isDisposed()) {
         throw new Error('Plugin unloaded before adoption.');
@@ -208,11 +217,11 @@ export class GroupAdoptionController {
     await this.publishCompletion();
   }
 
-  public async executeForDialog(plan: GroupAdoptionPlan, content: null | string): Promise<
+  public async executeForDialog(plan: GroupAdoptionPlan, content: null | string, previewWarning?: string): Promise<
     { journal: string; kind: 'pending'; message: string } | { kind: 'complete' } | { kind: 'retry'; message: string }
   > {
     try {
-      await this.execute(plan, content);
+      await this.execute(plan, content, previewWarning);
       return { kind: 'complete' };
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
@@ -272,12 +281,15 @@ export class GroupAdoptionController {
     return this.previews.run(key, signal, async (shared) => this.inspectPreview(folder, source, move, shared, knownMarkerPaths, layout));
   }
 
-  public async repair(folder: string, direction: 'external' | 'note'): Promise<void> {
+  public async repair(folder: string, direction: 'external' | 'note', statusIssues: readonly AuditIssue[] = []): Promise<void> {
     await this.host.assertNoPending?.(folder);
     const sequence = this.host.sequence();
     const directoryId = direction === 'note' ? await navigationDirectoryId(folder) : undefined;
     const snapshot = await this.scan();
     const binding = repairBinding(snapshot, folder);
+    // Full move scans read through Git exclusions and do not validate repository metadata.
+    const failures = statusIssues.filter((issue) => issue.unchecked && !isIntentionalExclusion(issue));
+    const { warning } = await this.checkRepairGaps({ ...snapshot, issues: [...snapshot.issues, ...failures] }, folder, binding.note, binding.uuid);
     const content = await this.readNote(binding.note);
     const externalPlan = direction === 'external'
       ? await this.checkExternalMove(snapshot, folder, sequence)
@@ -293,6 +305,9 @@ export class GroupAdoptionController {
     modal.titleEl.setText(direction === 'note' ? 'Move note to match external folder' : 'Move external folder to match note');
     modal.contentEl.createEl('p', { text: `Vault: ${snapshot.vaultRoot}\nExternal root: ${snapshot.externalRoot}` });
     modal.contentEl.createEl('p', { text: `Note: ${binding.note}\nExternal folder: ${folder}` });
+    if (warning) {
+      modal.contentEl.createEl('p', { text: warning });
+    }
     const layout = direction === 'note' ? addNoteLayoutSelector(modal.contentEl, snapshot.externalRoot, folder, this.noteLayout()) : undefined;
     const destination = modal.contentEl.createEl('p', { text: externalPlan?.markdownReport ?? '' });
     modal.contentEl.createEl('p', {
@@ -357,7 +372,7 @@ export class GroupAdoptionController {
       const button = modal.contentEl.createEl('button', { text: 'Retry checks' });
       button.onclick = (): void => {
         button.disabled = true;
-        this.repair(folder, direction).then(() => {
+        this.repair(folder, direction, statusIssues).then(() => {
           modal.close();
         }).catch((error: unknown) => {
           status.setText(String(error));
@@ -378,7 +393,7 @@ export class GroupAdoptionController {
       }
       const execute = async (): Promise<void> => {
         if (notePlan) {
-          const result = await this.executeForDialog(notePlan, content);
+          const result = await this.executeForDialog(notePlan, content, warning);
           if (result.kind === 'complete') {
             modal.close();
             return;
@@ -408,6 +423,7 @@ export class GroupAdoptionController {
           }
           const current = await this.scan(control);
           const fresh = await this.checkExternalMove(current, folder, sequence);
+          await this.checkRepairGaps(current, folder, binding.note, binding.uuid, warning ?? '');
           if (JSON.stringify(fresh.rows) !== JSON.stringify(externalPlan.rows) || await this.readNote(binding.note) !== content) {
             throw new Error('Evidence changed. Open a fresh preview.');
           }
@@ -670,6 +686,34 @@ export class GroupAdoptionController {
       await this.host.assertNoKnownConflict?.(externalRoot, expectedFolder);
     }
     return { expectedFolder, externalRoot, folderPath };
+  }
+
+  private async checkNoteMoveGaps(scan: AuditSnapshot, plan: GroupAdoptionPlan, previousWarning: null | string = ''): Promise<AuditSnapshot> {
+    if (!plan.repair || !plan.sourcePath) {
+      return scan;
+    }
+    const coverage = await this.checkRepairGaps(scan, plan.folderPath, plan.sourcePath, plan.uuid, previousWarning);
+    return coverage.snapshot;
+  }
+
+  private async checkRepairGaps(
+    scan: AuditSnapshot,
+    folder: string,
+    sourceNote: string,
+    uuid: string,
+    previousWarning: null | string = null
+  ): Promise<ReturnType<typeof checkMoveCoverage>> {
+    if (!scan.external.accessErrors.length && !scan.issues.some((issue) => issue.unchecked)) {
+      return { snapshot: scan };
+    }
+    const root = await resolveExternalRootPath(scan.externalRoot);
+    const known = this.host.knownFolders?.(root, uuid) ?? [];
+    const copies = known.map((copy) => path.resolve(scan.externalRoot, path.relative(root, copy)));
+    const coverage = checkMoveCoverage(scan, folder, sourceNote, copies);
+    if (previousWarning !== null && coverage.warning && coverage.warning !== previousWarning) {
+      new Notice(coverage.warning);
+    }
+    return coverage;
   }
 
   private confirmResumeScope(plan: GroupAdoptionPlan, checked: AdoptionInspectionPolicy, confirmed?: AdoptionInspectionPolicy): void {
@@ -937,7 +981,7 @@ export class GroupAdoptionController {
       ? await this.scopedScan(plan.folderPath, plan.expectedFolder, plan.inspectionPolicy.knownMarkerPaths)
       : undefined;
     const evidence = checked?.snapshot ?? await this.scan(control);
-    const scan = structuredClone(evidence);
+    const scan = await this.checkNoteMoveGaps(evidence, plan, journal.stage === 'verify' ? null : '');
     if (plan.inspectionPolicy || plan.repair) {
       await inspectSelectedMarker(plan);
     }
