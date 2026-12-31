@@ -23,6 +23,9 @@ details in agent guidance.
 ## Branch Workflow
 
 - Develop routine changes on `dev`.
+- If the checkout contains unrelated changes, use an isolated worktree for
+  implementation and headless validation. Keep live Obsidian tests and
+  sandbox refreshes in the primary checkout.
 - Keep `main` as the release/integration branch.
 - Merge `dev` to `main` only when changes are ready for integration or release.
 - Do not retarget Release Please or release documentation away from `main`
@@ -35,6 +38,9 @@ details in agent guidance.
 - `npm run sandbox:refresh`: build, install only plugin artifacts, and reload only
   the sandbox plugin, preserving notes, external files, settings, and journals.
 - `npm run test`: unit and adapter tests; excludes `**/*.integration.test.ts`.
+- On Windows, set `TEMP` and `TMP` for the test process to the same canonical
+  directory before running filesystem tests. Resolve it with Node's
+  `fs.realpathSync.native(os.tmpdir())` to avoid casing and short-path aliases.
 - Single test: `npx vitest run src/core/pathPolicy.test.ts`, or by name:
   `npx vitest run -t "<name>"`.
 - `npm run test:watch`
