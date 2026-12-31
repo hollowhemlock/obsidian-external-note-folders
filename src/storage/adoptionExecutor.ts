@@ -42,6 +42,7 @@ export interface AdoptionJournal {
 
 export interface AdoptionJournalEntry {
   completedAt: null | string;
+  directoryId?: string;
   externalFolder: string;
   folderPath: string;
   message: null | string;
@@ -159,8 +160,8 @@ async function assertCompletedEntry(
   operations: AdoptionExecutionOperations
 ): Promise<void> {
   const row = toAdoptionRow(entry);
-  await operations.assertMarkerMatches(row, entry.uuid);
   await operations.assertNoteUuidMatches(row, entry.uuid);
+  await operations.assertMarkerMatches(row, entry.uuid);
 }
 
 function buildNewJournal(plan: AdoptionPlan, runId: string): AdoptionJournal {
@@ -168,6 +169,7 @@ function buildNewJournal(plan: AdoptionPlan, runId: string): AdoptionJournal {
     completedAt: null,
     entries: getAdoptionRows(plan).map((row) => ({
       completedAt: null,
+      ...(row.directoryId ? { directoryId: row.directoryId } : {}),
       externalFolder: row.externalFolder,
       folderPath: row.folderPath,
       message: null,
@@ -198,27 +200,19 @@ async function executeEntry(
   entry.outcome = 'pending';
   await writeJournal(journalPath, journal);
 
-  if (entry.stage === 'frontmatter-write') {
-    await operations.assertMarkerMatches(row, entry.uuid);
-    await operations.writeNoteUuid(row, entry.uuid);
-    await operations.assertNoteUuidMatches(row, entry.uuid);
-    entry.stage = 'complete';
-    entry.outcome = 'success';
-    entry.completedAt = new Date().toISOString();
+  if (entry.stage !== 'frontmatter-write') {
+    entry.stage = 'preflight';
     await writeJournal(journalPath, journal);
-    return;
+    entry.stage = 'marker-write';
+    await writeJournal(journalPath, journal);
+    await operations.writeMarker(row, entry.uuid);
   }
 
-  entry.stage = 'preflight';
-  await writeJournal(journalPath, journal);
-  entry.stage = 'marker-write';
-  await writeJournal(journalPath, journal);
-  await operations.writeMarker(row, entry.uuid);
   await operations.assertMarkerMatches(row, entry.uuid);
   entry.stage = 'frontmatter-write';
   await writeJournal(journalPath, journal);
   await operations.writeNoteUuid(row, entry.uuid);
-  await operations.assertNoteUuidMatches(row, entry.uuid);
+  await assertCompletedEntry(entry, operations);
   entry.stage = 'complete';
   entry.outcome = 'success';
   entry.completedAt = new Date().toISOString();
@@ -272,6 +266,7 @@ function isAdoptionJournalEntry(input: unknown): input is AdoptionJournalEntry {
   return (
     isRecord(input)
     && isNullOrString(input['completedAt'])
+    && (input['directoryId'] === undefined || (typeof input['directoryId'] === 'string' && input['directoryId'].length > 0))
     && typeof input['externalFolder'] === 'string'
     && typeof input['folderPath'] === 'string'
     && isNullOrString(input['message'])
@@ -316,6 +311,7 @@ function isRecord(input: unknown): input is Record<string, unknown> {
 
 function toAdoptionRow(entry: AdoptionJournalEntry): AdoptionAdoptRow {
   return {
+    ...(entry.directoryId ? { directoryId: entry.directoryId } : {}),
     externalFolder: entry.externalFolder,
     folderPath: entry.folderPath,
     kind: 'adopt',

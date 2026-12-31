@@ -2,7 +2,7 @@
 
 Status: active high-level product intent authority
 
-Last reviewed: 2026-05-26
+Last reviewed: 2026-12-29
 
 This document is the authority for high-level product intent for External Note Folders. ADRs refine,
 constrain, and implement this intent for specific architectural, safety, command, testing, and
@@ -34,6 +34,33 @@ References:
 - [ADR-0001: Vault Is the Source of Truth](../adr/0001-vault-is-source-of-truth.md)
 - [ADR-0015: External Folder Path Derivation Rule](../adr/0015-external-folder-path-derivation.md)
 - [ADR-0027: UUID-Named External Folder Marker Files](../adr/0027-uuid-named-marker-files.md)
+
+### Invariance
+
+These rules hold across devices, note layouts and user preferences.
+
+- A binding belongs to one eligible vault note. Its UUID survives a move in either direction.
+  A matching path is a shortcut. It never assigns identity, proves ownership or authorizes a write.
+- One binding covers its subtree. Supporting notes inherit navigation only. They acquire no
+  identifier. Independent bindings cannot be established inside a bound subtree.
+- Each device uses one external root per vault. Treat the eligible vault as the record of note
+  identities and the external tree as potentially partial. Missing, excluded and unreadable
+  locations carry different evidence. None justifies silently replacing a folder or marker.
+- Opening and comparing destinations leave both stores untouched. Resolve known conflicts
+  explicitly each time. Require distinct expected paths before establishing a binding.
+  Every repair or move needs a fresh check and an explicit choice. Never delete user data.
+- Only one broad root scan may run at a time. Cancelling a search discards its result.
+  No background result may take focus from a different note or silently start a queued command.
+
+### Variance
+
+| What may vary | Consequence |
+| --- | --- |
+| Where work begins | Files can predate a note. Notes can predate files. Uncovered branches can be reviewed later. |
+| Location and availability | A folder may move, remain offset indefinitely, disappear from this device or return. Check the expected path first, then reverify remembered UUID locations on this device. |
+| Note layout | Both `Alpha.md` and `Alpha/Alpha.md` describe `Alpha/`. The default is beside the folder. A one-time override changes only the proposed creation or move. Neither layout wins an ownership dispute. |
+| Search and notices | Ask before a broad recovery search by default. Automatic search is optional. Routine inherited notices default on. Competing destinations, errors, progress and cancellation remain visible. |
+| Storage and tools | Obsidian Sync can carry research, intent and design while Git or another service handles working files. Each store remains usable with EXNF disabled. |
 
 ## Governance
 
@@ -72,16 +99,16 @@ It is especially justified for users who:
 
 ## Primary Workflow
 
-The main workflow is active-note driven:
-
-1. User works in an Obsidian note.
-2. User runs `Set up external folder` for a new relationship or `Open external folder` for an
-   existing one.
-3. Ordinary missing-folder setup uses targeted checks and opens immediately after a journaled bind.
-4. Imported marker restoration uses explicit confirmation and complete UUID uniqueness evidence.
-5. Root-wide diagnosis and repair remain explicit commands: External folder status, drift report,
-   adoption, reconcile, and migration. The status window also supports previewed single-folder
-   adoption and selected binding repairs; it does not perform automatic synchronization.
+1. Start work in any tool. Keep related files under the external root when they should appear in
+   coverage reviews. Add a note when the research, intent or design warrants one.
+2. Run `Open external folder` from the owner or a supporting note. A verified enclosing binding
+   takes priority over a matching child directory. Explain that choice when both exist.
+3. Without a binding, open the matching unmarked directory directly. If a marker identifies
+   another note, show the note and folder and wait for a choice. Never guess an uncertain owner.
+4. Use `Set up external folder` to establish a durable relationship. Fresh setup uses targeted
+   checks. Restoring an imported identity requires confirmation and complete uniqueness evidence.
+5. Review uncovered branches and drift in External folder status. Leave divergence in place or
+   preview a repair. Moving only an owner note may change which supporting notes inherit it.
 
 References:
 
@@ -244,7 +271,7 @@ Reference: [ADR-0032](../adr/0032-explicit-folder-group-adoption.md).
 | --- | --- | --- | --- |
 | Assign external folder identifier | Explicitly create vault note identity. | Writes vault frontmatter after vault-only identity validation; never scans or writes the external root. | [ADR-0001](../adr/0001-vault-is-source-of-truth.md), [ADR-0007](../adr/0007-uuid-regeneration-and-manual-edits.md) |
 | Set up external folder | Pragmatically create, bind, restore, open, or resume the active note's expected folder. | Targeted checks for fresh setup; complete scan and confirmation for imported identity restoration; dedicated journal; no overwrite or delete. | [ADR-0031](../adr/0031-pragmatic-active-note-setup.md) |
-| Open external folder | Navigate from active note to its bound folder and provide active-note recovery when needed. | May create/adopt external folder state only for an already-identified note. Never creates note identity. | [ADR-0023](../adr/0023-open-external-folder-does-not-assign-identity.md), [ADR-0025](../adr/0025-active-note-open-recovery-scan.md) |
+| Open external folder | Navigate by direct or inherited UUID, or by path when unbound. | Navigation is read-only. Explicit recovery may create or adopt for a direct owner. Supporting notes can request only confirmed restoration of the owner’s missing marker. | [ADR-0023](../adr/0023-open-external-folder-does-not-assign-identity.md), [ADR-0025](../adr/0025-active-note-open-recovery-scan.md) |
 | Adopt exact-path external folders | Bind deepest exact safe note/folder matches in mixed roots without creating nested bindings. | Whole-plan confirmation, marker first, frontmatter second, journaled, row-local safe. | [ADR-0026](../adr/0026-safe-partial-exact-adoption-with-external-root-ignore-patterns.md) |
 | Suggest moved external folder matches | Surface equivalently named unassigned notes and unmarked folders whose relative paths diverged without treating a name as identity. | Read-only; unique among checked eligible paths; never adopts, writes, or moves. | [ADR-0030](../adr/0030-read-only-moved-folder-name-suggestions.md) |
 | Report external folder drift | Explain current vault/external-root mismatch without mutation. | Read-only. | [ADR-0009](../adr/0009-status-model.md), [ADR-0028](../adr/0028-core-fixture-semantics-with-cli-smoke.md) |
@@ -279,6 +306,8 @@ References:
 
 The current product intent excludes:
 
+- project creation, classification, launch dashboards and arranging windows
+- journal privacy, inbox organization, and selecting or sharing context with language models
 - bidirectional synchronization between vault and external root;
 - automatic deletion or cleanup of external folders or marker files;
 - automatic reverse reconciliation from external folders into vault notes;

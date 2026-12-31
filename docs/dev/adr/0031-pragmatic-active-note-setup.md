@@ -30,7 +30,19 @@ or inaccessible evidence, and no other vault owner. This is a narrow recovery
 exception to ADR-0008, not automatic reverse reconciliation.
 
 `Assign external folder identifier` remains vault-only. `Open external folder`
-still never creates note identity.
+still never creates note identity. Both assignment and setup require distinct
+expected paths among eligible notes, even when neither layout has a UUID.
+Assignment uses vault path derivation without checking external availability.
+Compare both the vault hierarchy and the physical target after path shortening.
+Read overlapping notes through the adapter before effects and on resume.
+Restoration also reads every eligible note to check UUID ownership. Preserve
+any interrupted work if another note now claims the destination.
+
+A supporting note can request a marker-only preview for one unambiguous
+enclosing owner. Name the owner, its UUID, target and exact marker. Require
+explicit confirmation and recheck inheritance, owner, root, target and known
+locations before writing. Neither note is changed. Never create a folder or
+adopt a different candidate through this supporting-note action.
 
 Setup uses a separate journal whose stages name the next operation:
 `folder-create`, `marker-write`, `frontmatter-write`, and `complete`. Resume
@@ -62,8 +74,14 @@ rules, tracked paths, and metadata exclusions. Intentional omissions are disclos
 not blockers. Required read failures, unignored links, repository-validation
 failures, overlapping identified reservations, and observed marker conflicts block.
 Ordinary descendant notes without UUIDs do not reserve the identified parent's
-binding. Known competing UUID locations are rechecked; no whole-root scan is
-required, and scoped checks do not establish exhaustive uniqueness.
+binding. Recheck known copies of the UUID and known ancestor or descendant
+markers of any UUID, including locations now excluded from discovery.
+Missing evidence from a filtered scan cannot clear a known conflict.
+Compare physical directories before dismissing a spelling variant as an alias.
+A known location with malformed evidence remains unresolved. A conflict can
+block creation without being a launch destination. Offer inspection only for
+a verified copy of the requested UUID below the root and check it again on
+click. Scoped checks do not establish exhaustive uniqueness.
 
 The pure repair plan captures identity, root, target, policy, omissions, known
 locations, and mutation sequence. Confirmation permits exclusive marker creation

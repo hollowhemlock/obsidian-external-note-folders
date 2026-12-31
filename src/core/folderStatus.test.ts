@@ -30,6 +30,65 @@ function fixture(notePath = 'Elsewhere.md'): { folder: string; scan: ReturnType<
   return { folder, scan };
 }
 describe('folder status evidence', () => {
+  it('pairs competing folder notes with their own verified UUID locations', () => {
+    const { folder, scan } = fixture('Folder.md');
+    const moved = path.join(scan.externalRoot, 'Archive');
+    const other = '22222222-2222-4222-8222-222222222222';
+    scan.folders.push(moved);
+    scan.notes.push({
+      hasExnf: true,
+      notePath: path.join(scan.vaultRoot, 'Folder/Folder.md'),
+      relativePath: 'Folder/Folder.md',
+      status: 'valid',
+      uuid: other,
+      value: other
+    });
+    scan.markers.push({ folderPath: moved, format: 'uuid-named', markerPath: path.join(moved, `${other}.exnf`), status: 'valid', uuid: other });
+    scan.vault.bindings.set(other, 'Folder/Folder.md');
+    scan.external.bindings.set(other, moved);
+    const node = buildLeafReport(scan).tree?.find((item) => item.folderPath === folder);
+    expect(node?.conflict).toBe(true);
+    expect(node?.notes).toMatchObject([{ matchedFolders: [folder], notePath: 'Folder.md' }, { matchedFolders: [moved], notePath: 'Folder/Folder.md' }]);
+  });
+  it.each(['root', 'malformed', 'legacy conflict', 'unchecked', 'marker directory', 'marker link'])(
+    'keeps %s as evidence without pairing it as a competing note destination',
+    (kind) => {
+      const { folder, scan } = fixture('Folder.md');
+      const other = '22222222-2222-4222-8222-222222222222';
+      scan.notes.push({
+        ...scan.notes[0]!,
+        notePath: path.join(scan.vaultRoot, 'Folder/Folder.md'),
+        relativePath: 'Folder/Folder.md',
+        uuid: other,
+        value: other
+      });
+      const markerPath = path.join(folder, '.exnf');
+      if (kind === 'root') {
+        scan.markers[0] = { ...scan.markers[0]!, folderPath: scan.externalRoot, markerPath: path.join(scan.externalRoot, `${UUID}.exnf`) };
+        scan.external.bindings.set(UUID, scan.externalRoot);
+      } else if (kind === 'legacy conflict') {
+        scan.markers.push({ folderPath: folder, format: 'legacy', markerPath, status: 'valid', uuid: other });
+      } else if (kind === 'marker directory') {
+        scan.folders.push(markerPath);
+      } else if (kind === 'marker link') {
+        scan.issues.push({ kind: 'link', location: markerPath, reason: 'Unchecked link', scope: 'external', unchecked: true });
+      } else {
+        const status = kind === 'malformed' ? 'invalid-marker' : 'unchecked-marker';
+        scan.markers.push({ folderPath: folder, format: 'legacy', markerPath, status, uuid: '' });
+      }
+      const node = buildLeafReport(scan).tree?.find((item) => item.folderPath === folder);
+      expect(node?.notes).toMatchObject([{ matchedFolders: [], uuid: UUID }, { matchedFolders: [], uuid: other }]);
+      expect(node?.evidence?.relatedFolders).toContain(kind === 'root' ? scan.externalRoot : folder);
+    }
+  );
+  it('separates an inspectable moved binding from a root-level copy for missing marker repair', () => {
+    const { folder, scan } = fixture('Elsewhere.md');
+    scan.folders.push(path.join(scan.externalRoot, 'Elsewhere'));
+    scan.markers.push({ ...scan.markers[0]!, folderPath: scan.externalRoot, markerPath: path.join(scan.externalRoot, `${UUID}.exnf`) });
+    const node = buildLeafReport(scan).tree?.find((item) => item.relativePath === 'Elsewhere');
+    expect(node?.notes).toMatchObject([{ matchedFolders: [folder], uuid: UUID }]);
+    expect(node?.evidence?.relatedFolders).toContain(scan.externalRoot);
+  });
   it('hides unreadable boundaries without hiding marker warnings or relaxing parent restrictions', () => {
     const { scan } = fixture('Folder.md');
     scan.statusScanMode = 'filtered';

@@ -12,6 +12,8 @@ import type {
   ExternalScanResult
 } from '../core/verify.ts';
 
+import { runAuditSteps } from '../auditScheduler.ts';
+import { sortAuditSteps } from '../core/auditSteps.ts';
 import { buildExternalRootIgnoreMatcher } from '../core/externalRootIgnore.ts';
 import {
   classifyExnfMarkerFileName,
@@ -31,6 +33,18 @@ export interface ScanExternalRootFileSystem {
 export interface ScanExternalRootOptions {
   fileSystem?: ScanExternalRootFileSystem;
   ignorePatterns?: readonly string[];
+  onProgress?: (counts: { directories: number; markers: number }) => void;
+  signal?: AbortSignal;
+}
+
+const WIDE_DIRECTORY_THRESHOLD = 1024;
+const SLICE_MS = 8;
+
+interface WalkContext {
+  fileSystem: ScanExternalRootFileSystem;
+  ignoreMatcher: ReturnType<typeof buildExternalRootIgnoreMatcher>;
+  options: ScanExternalRootOptions;
+  result: ExternalScanResult;
 }
 
 const DEFAULT_FILE_SYSTEM: ScanExternalRootFileSystem = {
@@ -47,6 +61,7 @@ export async function scanExternalRoot(
   externalRootPath: string,
   options: ScanExternalRootOptions = {}
 ): Promise<ExternalScanResult> {
+  options.signal?.throwIfAborted();
   const fileSystem = options.fileSystem ?? DEFAULT_FILE_SYSTEM;
   const trimmedRootPath = externalRootPath.trim();
   const result: ExternalScanResult = {
@@ -86,6 +101,7 @@ export async function scanExternalRoot(
   try {
     canonicalRootPath = await fileSystem.resolveRealPath(trimmedRootPath);
   } catch (error: unknown) {
+    options.signal?.throwIfAborted();
     result.accessErrors.push({
       location: trimmedRootPath,
       message: getErrorMessage(error)
@@ -93,11 +109,14 @@ export async function scanExternalRoot(
     return result;
   }
 
+  options.signal?.throwIfAborted();
   result.rootPath = canonicalRootPath;
   const ignoreMatcher = buildExternalRootIgnoreMatcher(canonicalRootPath, options.ignorePatterns ?? []);
   result.ignoreErrors = ignoreMatcher.errors;
   result.ignorePatterns = ignoreMatcher.patterns;
-  await walkDirectory(canonicalRootPath, result, fileSystem, ignoreMatcher, true);
+  const context = { fileSystem, ignoreMatcher, options, result };
+  await walkDirectory(canonicalRootPath, context, true);
+  reportProgress(context);
   return result;
 }
 
@@ -117,6 +136,49 @@ function ignoreMatcherRelativePath(externalRootPath: string, folderPath: string)
   return path.relative(externalRootPath, folderPath).replaceAll(path.sep, '/');
 }
 
+async function readDirectory(directoryPath: string, context: WalkContext, isRoot: boolean): Promise<Dirent[] | undefined> {
+  const { fileSystem, options, result } = context;
+  reportProgress(context);
+  let entries: Dirent[];
+  try {
+    entries = await fileSystem.readDirectoryEntries(directoryPath);
+  } catch (error: unknown) {
+    options.signal?.throwIfAborted();
+    const code = getErrorCode(error);
+    const issue = {
+      ...(code ? { code } : {}),
+      location: directoryPath,
+      message: getErrorMessage(error)
+    };
+    if (isRoot) {
+      result.accessErrors.push(issue);
+    } else {
+      result.skippedDirectories.push(issue);
+    }
+    return undefined;
+  }
+  options.signal?.throwIfAborted();
+  function compare(left: Dirent, right: Dirent): number {
+    return left.name.localeCompare(right.name);
+  }
+  return entries.length >= WIDE_DIRECTORY_THRESHOLD
+    ? await runAuditSteps(sortAuditSteps(entries, compare), options)
+    : [...entries].sort(compare);
+}
+
+async function readLegacyMarker(markerPath: string, { fileSystem, options, result }: WalkContext): Promise<string | undefined> {
+  try {
+    return await fileSystem.readMarkerFile(markerPath);
+  } catch (error: unknown) {
+    options.signal?.throwIfAborted();
+    const issue = { location: markerPath, message: getErrorMessage(error) };
+    const code = getErrorCode(error);
+    result.markerReadErrors?.push({ ...issue, ...(code ? { code } : {}) });
+    result.malformedMarkers.push(issue);
+    return undefined;
+  }
+}
+
 function registerLegacyMarkerConflict(
   directoryPath: string,
   directoryMarkers: ExternalMarkerRecord[],
@@ -133,38 +195,29 @@ function registerLegacyMarkerConflict(
   });
 }
 
-function sortDirectoryEntries(entries: readonly Dirent[]): Dirent[] {
-  return [...entries].sort((left, right) => left.name.localeCompare(right.name));
+function reportProgress({ options, result }: WalkContext): void {
+  options.signal?.throwIfAborted();
+  options.onProgress?.({ directories: result.directories.length, markers: result.markers?.length ?? 0 });
+  options.signal?.throwIfAborted();
 }
 
-async function walkDirectory(
-  directoryPath: string,
-  result: ExternalScanResult,
-  fileSystem: ScanExternalRootFileSystem,
-  ignoreMatcher: ReturnType<typeof buildExternalRootIgnoreMatcher>,
-  isRoot: boolean
-): Promise<void> {
-  let entries: Dirent[];
-  try {
-    entries = await fileSystem.readDirectoryEntries(directoryPath);
-  } catch (error: unknown) {
-    const code = getErrorCode(error);
-    const issue = {
-      ...(code ? { code } : {}),
-      location: directoryPath,
-      message: getErrorMessage(error)
-    };
-    if (isRoot) {
-      result.accessErrors.push(issue);
-    } else {
-      result.skippedDirectories.push(issue);
-    }
+async function walkDirectory(directoryPath: string, context: WalkContext, isRoot: boolean): Promise<void> {
+  const { ignoreMatcher, options, result } = context;
+  const entries = await readDirectory(directoryPath, context, isRoot);
+  if (!entries) {
     return;
   }
-  entries = sortDirectoryEntries(entries);
-
+  let sliceStarted = performance.now();
   const directoryMarkers: ExternalMarkerRecord[] = [];
   for (const entry of entries) {
+    if (performance.now() - sliceStarted >= SLICE_MS) {
+      reportProgress(context);
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      sliceStarted = performance.now();
+    }
+    options.signal?.throwIfAborted();
     const entryPath = path.join(directoryPath, entry.name);
     if (entry.isSymbolicLink()) {
       continue;
@@ -180,7 +233,8 @@ async function walkDirectory(
       }
 
       result.directories.push(entryPath);
-      await walkDirectory(entryPath, result, fileSystem, ignoreMatcher, false);
+      await walkDirectory(entryPath, context, false);
+      sliceStarted = performance.now();
       continue;
     }
 
@@ -202,17 +256,10 @@ async function walkDirectory(
       continue;
     }
 
-    let legacyContents = '';
-    if (markerFileName.kind === 'legacy') {
-      try {
-        legacyContents = await fileSystem.readMarkerFile(entryPath);
-      } catch (error: unknown) {
-        const issue = { location: entryPath, message: getErrorMessage(error) };
-        const code = getErrorCode(error);
-        result.markerReadErrors?.push({ ...issue, ...(code ? { code } : {}) });
-        result.malformedMarkers.push(issue);
-        continue;
-      }
+    const legacyContents = markerFileName.kind === 'legacy' ? await readLegacyMarker(entryPath, context) : '';
+    options.signal?.throwIfAborted();
+    if (legacyContents === undefined) {
+      continue;
     }
 
     try {

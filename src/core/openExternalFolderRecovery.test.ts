@@ -17,6 +17,42 @@ const UUID = '123e4567-e89b-42d3-a456-426614174000';
 const OTHER_UUID = '123e4567-e89b-42d3-a456-426614174001';
 
 describe('open external folder recovery plan', () => {
+  it('blocks recovery writes for a known duplicate vault owner', () => {
+    const root = path.resolve('external-root');
+    const plan = buildOpenExternalFolderRecoveryPlan({
+      expectedState: { folderPath: path.join(root, 'Alpha'), kind: 'missing' },
+      externalScan: buildExternalScan({ directories: [path.join(root, 'Archive', 'Alpha')] }),
+      notePath: 'Alpha.md',
+      uuid: UUID,
+      vaultScan: buildVaultScan({ bindings: new Map([[UUID, 'Alpha.md']]), duplicatePaths: new Map([[UUID, ['Alpha.md', 'Beta.md']]]) })
+    });
+    expect(plan.canCreateExpected).toBe(false);
+    expect(plan.errors.join(' ')).toContain('Beta.md');
+  });
+
+  it('disables nested destinations while keeping unrelated candidates available', () => {
+    const root = path.resolve('external-root');
+    const parent = path.join(root, 'Projects');
+    const occupied = path.join(root, 'Archive', 'Alpha');
+    const available = path.join(root, 'Other', 'Alpha');
+    const plan = buildOpenExternalFolderRecoveryPlan({
+      expectedState: { folderPath: path.join(parent, 'Alpha'), kind: 'missing' },
+      externalScan: buildExternalScan({
+        bindings: new Map([[OTHER_UUID, parent]]),
+        directories: [parent, occupied, available],
+        duplicatePaths: new Map([[OTHER_UUID, [parent, path.join(occupied, 'Nested')]]])
+      }),
+      notePath: 'Projects/Alpha.md',
+      uuid: UUID,
+      vaultScan: buildVaultScan()
+    });
+    expect(plan.canCreateExpected).toBe(false);
+    expect(plan.warnings.join(' ')).toContain('Projects');
+    expect(plan.candidateRows.find((row) => row.folderPath === occupied)?.markerMessage).toContain('Nested');
+    expect(plan.candidateRows.find((row) => row.folderPath === available)?.markerMessage).toBeNull();
+    expect(plan.errors).toEqual([]);
+  });
+
   it('opens exactly one off-path active UUID match by default', () => {
     const externalRootPath = path.resolve('external-root');
     const actualFolderPath = path.join(externalRootPath, 'Projects', 'Old Alpha');

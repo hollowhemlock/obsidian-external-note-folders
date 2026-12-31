@@ -6,6 +6,7 @@ import {
 } from 'vitest';
 
 import { buildMarkerRepairPlan } from './markerRepair.ts';
+import { deriveExternalFolderPath } from './pathPolicy.ts';
 
 const uuid = '123e4567-e89b-42d3-a456-426614174000';
 const root = path.resolve('external');
@@ -41,6 +42,32 @@ function fixture(): Parameters<typeof buildMarkerRepairPlan>[0] {
   };
 }
 describe('missing marker repair plans', () => {
+  it('blocks a repair over an identified child without a supported local path', () => {
+    const input = fixture();
+    const notePath = `Alpha/${'123456789012/'.repeat(20)}Research.md`;
+    const child = { identity: { kind: 'valid' as const, uuid: '223e4567-e89b-42d3-a456-426614174000' }, notePath };
+    expect(buildMarkerRepairPlan({ ...input, notes: [...input.notes, child] }).errors.join(' ')).toContain(notePath);
+  });
+
+  it('retains a shortened parent reservation and distinguishes known nested markers from duplicate UUIDs', () => {
+    const externalRootPath = path.resolve('/Backups', 'x'.repeat(100));
+    const name = 'a'.repeat(233 - externalRootPath.length);
+    const notePath = `${name}/Research.md`;
+    const targetPath = deriveExternalFolderPath(notePath, externalRootPath);
+    const input = fixture();
+    const plan = buildMarkerRepairPlan({
+      ...input,
+      context: { ...input.context, externalRootPath, notePath, targetPath },
+      inspection: { ...input.inspection, externalRootPath, targetPath },
+      knownMatches: [path.join(targetPath, 'dist')],
+      notes: [
+        { identity: { kind: 'valid', uuid }, notePath },
+        { identity: { kind: 'valid', uuid: '223e4567-e89b-42d3-a456-426614174000' }, notePath: `${name}.md` }
+      ]
+    });
+    expect(plan.errors).toEqual([expect.stringContaining(`${name}.md`), expect.stringContaining('ancestor or descendant')]);
+  });
+
   it('allows intentional omissions and ordinary descendant notes without assigning identity', () => {
     const input = fixture();
     const plan = buildMarkerRepairPlan(input);

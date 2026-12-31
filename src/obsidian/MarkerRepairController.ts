@@ -6,6 +6,7 @@ import type {
   MarkerRepairContext,
   MarkerRepairPlan
 } from '../core/markerRepair.ts';
+import type { ObserveMarkers } from '../storage/markerRepairInspection.ts';
 import type {
   SetupExecutionOperations,
   SetupJournal
@@ -22,6 +23,7 @@ import {
 } from '../core/pathPolicy.ts';
 import { assertBindingNoteAllowed } from '../core/templateExclusions.ts';
 import {
+  inspectNavigationFolder,
   resolveExternalRootPath,
   writeExpectedMarkerIfMissingOrMatching
 } from '../storage/boundExternalFolder.ts';
@@ -42,8 +44,9 @@ export interface MarkerRepairHost {
   assertNoPending: (folder: string, except?: string) => Promise<void>;
   changed: (folder: string, note: null | string) => void;
   journalRoot: () => string;
-  knownFolders: (uuid: string) => string[];
+  markerObservations: (uuid: string, root: string, target: string) => ReadonlyMap<string, number>;
   mutate: (operation: () => Promise<void>) => Promise<void>;
+  observedMarkers?: ObserveMarkers;
   openFolder: (folder: string) => Promise<void>;
   refresh: () => Promise<void>;
   sequence: () => number;
@@ -62,12 +65,13 @@ export class MarkerRepairController {
     assertBindingNoteAllowed(context.notePath, this.host.settings().templateExcludePatterns);
     const current = await this.context(context.notePath, context.targetPath, context.uuid, context.knownFolders);
     const notes = await readMarkerRepairNotes(this.app, current.templatePatterns, signal);
-    const { inspection, knownMatches } = await inspectMarkerRepair(current, signal);
+    const { directoryId, inspection, knownMatches } = await inspectMarkerRepair(current, signal, this.host.observedMarkers);
     signal?.throwIfAborted();
     if (mutationSequence !== this.host.sequence()) {
       throw new Error('Bindings changed during inspection. Preview again.');
     }
-    return buildMarkerRepairPlan({ context: current, inspection, knownMatches, mutationSequence, notes });
+    const plan = buildMarkerRepairPlan({ context: current, inspection, knownMatches, mutationSequence, notes });
+    return directoryId ? { ...plan, directoryId } : plan;
   }
 
   public dispose(): void {
@@ -78,14 +82,15 @@ export class MarkerRepairController {
     this.dialogs.clear();
   }
 
-  public async execute(plan: MarkerRepairPlan, journalPath?: string, signal?: AbortSignal): Promise<void> {
+  public async execute(plan: MarkerRepairPlan, journalPath?: string, signal?: AbortSignal, validate?: () => Promise<void>): Promise<void> {
     await this.host.mutate(async () => {
       if (plan.mutationSequence !== this.host.sequence()) {
         throw new Error('Repair preview is stale. Preview again.');
       }
       await this.host.assertNoPending(plan.targetPath, journalPath);
       await this.revalidate(plan, signal);
-      const operations = this.operations(plan, signal);
+      await validate?.();
+      const operations = this.operations(plan, signal, validate);
       if (journalPath) {
         await updateMarkerRepairJournal(journalPath, plan);
       }
@@ -103,7 +108,7 @@ export class MarkerRepairController {
     return (await listIncompleteSetupJournals(this.host.journalRoot())).filter((journal) => journal.action === 'create-missing-marker');
   }
 
-  public async preview(notePath: string, targetPath: string, knownFolders: string[] = [], journalPath?: string): Promise<void> {
+  public async preview(notePath: string, targetPath: string, knownFolders: string[] = [], journalPath?: string, validate?: () => Promise<void>): Promise<void> {
     const modal = new Modal(this.app);
     const abort = new AbortController();
     this.dialogs.add(modal);
@@ -148,9 +153,13 @@ export class MarkerRepairController {
         }
       }
       for (const folder of plan.knownMatches) {
-        const inspect = modal.contentEl.createEl('button', { text: 'Inspect existing binding' });
+        if (!await this.canInspect(plan, folder, abort.signal)) {
+          continue;
+        }
+        abort.signal.throwIfAborted();
+        const inspect = modal.contentEl.createEl('button', { text: `Inspect existing binding at ${folder}` });
         inspect.onclick = (): void => {
-          this.host.openFolder(folder).catch((error: unknown) => {
+          this.openVerifiedCopy(plan, folder, abort.signal).catch((error: unknown) => {
             status.setText(String(error));
           });
         };
@@ -159,7 +168,7 @@ export class MarkerRepairController {
       confirm.disabled = plan.errors.length > 0;
       confirm.onclick = (): void => {
         confirm.disabled = true;
-        this.execute(plan, journalPath, abort.signal).then(async () => {
+        this.execute(plan, journalPath, abort.signal, validate).then(async () => {
           modal.close();
           await this.host.refresh();
         }).catch((error: unknown) => {
@@ -169,7 +178,7 @@ export class MarkerRepairController {
             this.pending().then(async (pending) => {
               const journal = pending.find((item) => item.notePath === notePath);
               modal.close();
-              await this.preview(notePath, targetPath, knownFolders, journal?.journalPath);
+              await this.preview(notePath, targetPath, knownFolders, journal?.journalPath, validate);
             }).catch((failure: unknown) => {
               status.setText(String(failure));
             });
@@ -192,16 +201,27 @@ export class MarkerRepairController {
     }
   }
 
+  private async canInspect(plan: MarkerRepairPlan, folder: string, signal: AbortSignal): Promise<boolean> {
+    if (folder === plan.externalRootPath || await resolveExternalRootPath(this.host.settings().externalRootPath) !== plan.externalRootPath) {
+      return false;
+    }
+    const current = await inspectNavigationFolder(plan.externalRootPath, folder, this.markerObserver(plan.externalRootPath, signal));
+    return current.uuids.includes(plan.uuid);
+  }
+
   private async context(notePath: string, targetPath: string, uuid: string, knownFolders: string[]): Promise<MarkerRepairContext> {
     const settings = this.host.settings();
     const externalRootPath = await resolveExternalRootPath(settings.externalRootPath);
     if (identity(deriveExternalFolderPath(notePath, externalRootPath)) !== identity(targetPath)) {
       throw new Error('The selected note does not map to this folder.');
     }
+    const observed = this.host.markerObservations(uuid, externalRootPath, targetPath);
+    const folders = new Set([...knownFolders, ...observed.keys()]);
+    folders.delete(targetPath);
     return {
       externalRootPath,
       ignorePatterns: [...settings.externalRootIgnorePatterns],
-      knownFolders: [...new Set([...knownFolders, ...this.host.knownFolders(uuid)])].sort(),
+      knownFolders: [...folders].sort(),
       notePath,
       targetPath,
       templatePatterns: [...(settings.templateExcludePatterns ?? [])],
@@ -209,7 +229,22 @@ export class MarkerRepairController {
     };
   }
 
-  private operations(plan: MarkerRepairPlan, signal?: AbortSignal): SetupExecutionOperations {
+  private markerObserver(root: string, signal?: AbortSignal): (folderPath: string, uuids: string[]) => void {
+    return (folderPath, uuids) => {
+      signal?.throwIfAborted();
+      this.host.observedMarkers?.(root, uuids.map((uuid) => ({ folderPath, uuid })));
+    };
+  }
+
+  private async openVerifiedCopy(plan: MarkerRepairPlan, folder: string, signal: AbortSignal): Promise<void> {
+    if (!await this.canInspect(plan, folder, signal)) {
+      throw new Error('Folder or marker changed. Preview again.');
+    }
+    signal.throwIfAborted();
+    await this.host.openFolder(folder);
+  }
+
+  private operations(plan: MarkerRepairPlan, signal?: AbortSignal, validate?: () => Promise<void>): SetupExecutionOperations {
     async function forbidden(): Promise<void> {
       throw new Error('Marker repair cannot create folders or write notes.');
     }
@@ -223,15 +258,35 @@ export class MarkerRepairController {
       createFolder: forbidden,
       writeMarker: async (journal): Promise<void> => {
         this.assertJournal(plan, journal);
+        const observations = (): ReadonlyMap<string, number> => this.host.markerObservations(plan.uuid, plan.externalRootPath, plan.targetPath);
+        const checked = observations();
         const fresh = await this.revalidate(plan, signal);
         const selected = await readMarkerRepairNote(this.app, plan.notePath);
         if (selected.identity.kind !== 'valid' || selected.identity.uuid !== plan.uuid) {
           throw new Error('Note identity changed before marker creation.');
         }
+        await validate?.();
         signal?.throwIfAborted();
         if (!fresh.markerPresent) {
           try {
-            await writeExpectedMarkerIfMissingOrMatching({ externalRootPath: plan.externalRootPath, notePath: plan.notePath, uuid: plan.uuid });
+            await writeExpectedMarkerIfMissingOrMatching({
+              beforeWrite: () => {
+                signal?.throwIfAborted();
+                // Status may report a new copy or rediscover one we just checked as missing.
+                for (const [folder, observation] of observations()) {
+                  if (folder !== plan.targetPath && checked.get(folder) !== observation) {
+                    throw new Error(`Marker location changed: ${folder}. Preview again.`);
+                  }
+                }
+              },
+              externalRootPath: plan.externalRootPath,
+              notePath: plan.notePath,
+              observed: this.markerObserver(plan.externalRootPath, signal),
+              rejectNonFileMarkers: true,
+              ...(plan.directoryId ? { selectedDirectoryId: plan.directoryId } : {}),
+              selectedFolder: plan.targetPath,
+              uuid: plan.uuid
+            });
           } catch (error: unknown) {
             if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'EEXIST') {
               throw error;
@@ -250,6 +305,9 @@ export class MarkerRepairController {
     const fresh = await this.check(plan.repairContext, signal);
     if (fresh.errors.length) {
       throw new Error(fresh.errors.join('\n'));
+    }
+    if (!plan.directoryId || plan.directoryId !== fresh.directoryId) {
+      throw new Error('The selected directory changed. Preview again.');
     }
     if (!sameMarkerRepairScope(plan, fresh)) {
       throw new Error('Repair settings or exclusions changed. Preview again.');

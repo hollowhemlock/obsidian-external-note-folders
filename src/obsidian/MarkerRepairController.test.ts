@@ -7,6 +7,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
   writeFile
@@ -24,8 +25,11 @@ import {
 import type { MarkerRepairContext } from '../core/markerRepair.ts';
 import type { MarkerRepairHost } from './MarkerRepairController.ts';
 
+import { buildLeafReport } from '../core/leafReport.ts';
+import { scanAdoptionAudit } from '../storage/auditScan.ts';
 import { writeExpectedMarkerIfMissingOrMatching } from '../storage/boundExternalFolder.ts';
 import { listIncompleteSetupJournals } from '../storage/setupExecutor.ts';
+import { FolderLocations } from './FolderLocations.ts';
 import { MarkerRepairController } from './MarkerRepairController.ts';
 import { readMarkerRepairNotes } from './markerRepairVault.ts';
 
@@ -34,7 +38,26 @@ vi.mock('../storage/boundExternalFolder.ts', async (original) => {
   const actual = await original<typeof import('../storage/boundExternalFolder.ts')>();
   return { ...actual, writeExpectedMarkerIfMissingOrMatching: vi.fn(actual.writeExpectedMarkerIfMissingOrMatching) };
 });
-vi.mock('obsidian', async (original) => ({ ...await original<object>(), parseYaml: (await import('yaml')).parse }));
+const buttons: { onclick?: () => void; text: string }[] = [];
+const message = vi.fn();
+vi.mock('obsidian', async (original) => ({
+  ...await original<object>(),
+  Modal: class {
+    public readonly contentEl = {
+      createEl: (tag: string, { text }: { text: string } = { text: '' }): object => {
+        const element = { createEl: this.contentEl.createEl, setText: message, text };
+        if (tag === 'button') {
+          buttons.push(element);
+        }
+        return element;
+      }
+    };
+
+    public readonly open = vi.fn();
+    public readonly titleEl = { setText: vi.fn() };
+  },
+  parseYaml: (await import('yaml')).parse
+}));
 const roots: string[] = [];
 afterEach(async () => {
   for (const root of roots.splice(0)) {
@@ -98,7 +121,7 @@ async function fixture(): Promise<Fixture> {
     assertNoPending: async () => undefined,
     changed,
     journalRoot: () => journalRoot,
-    knownFolders: () => [],
+    markerObservations: () => new Map(),
     mutate: async (operation) => operation(),
     openFolder: async () => undefined,
     refresh: async () => undefined,
@@ -133,7 +156,25 @@ async function fixture(): Promise<Fixture> {
     vault
   };
 }
+function trackLocations(f: Fixture): FolderLocations {
+  const locations = new FolderLocations(f.app);
+  f.host.markerObservations = (id, root, target): Map<string, number> => locations.observationsForWrite(root, id, target);
+  f.host.observedMarkers = (root, markers): void => {
+    locations.observedMarkers(root, markers);
+  };
+  return locations;
+}
+
 describe('shared marker repair service', () => {
+  it('checks the supporting note again immediately before creating the marker', async () => {
+    const f = await fixture();
+    const plan = await f.controller.check(f.context);
+    const validate = vi.fn(async () => undefined).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Inherited owner changed'));
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow('Inherited owner changed');
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+    expect(await readFile(path.join(f.vault, 'Alpha.md'), 'utf8')).toBe(f.content);
+  });
   it('repairs the supplied four-exclusion case without changing the note or payload', async () => {
     const f = await fixture();
     const plan = await f.controller.check(f.context);
@@ -172,6 +213,173 @@ describe('shared marker repair service', () => {
     await writeFile(path.join(other, '.exnf'), uuid);
     expect((await f.controller.check(f.context)).knownMatches).toEqual([other]);
   });
+  // R2 → R3: a known off-path marker must prevent a second binding, even across commands.
+  it('remembers additional identities found while rechecking a known copy for another note', async () => {
+    const f = await fixture();
+    const locations = trackLocations(f);
+    const archive = path.join(f.external, 'Archive');
+    const beta = path.join(f.external, 'Beta');
+    const betaUuid = '223e4567-e89b-42d3-a456-426614174000';
+    await mkdir(archive);
+    await mkdir(beta);
+    await writeFile(path.join(archive, `${uuid}.exnf`), '');
+    locations.checked(f.external, uuid, archive, true);
+    await writeFile(path.join(archive, `${betaUuid}.exnf`), '');
+    await writeFile(path.join(f.vault, 'Beta.md'), `---\nexnf: ${betaUuid}\n---\n`);
+
+    expect((await f.controller.check(f.context)).knownMatches).toEqual([archive]);
+    const plan = await f.controller.check({ ...f.context, notePath: 'Beta.md', targetPath: beta, uuid: betaUuid });
+    expect(plan.knownMatches).toEqual([archive]);
+    await expect(f.controller.execute(plan)).rejects.toThrow(archive);
+    expect(await readdir(beta)).toEqual([]);
+  });
+  it('stops marker creation when Status reports a copy during final validation', async () => {
+    const f = await fixture();
+    const locations = trackLocations(f);
+    const archive = path.join(f.external, 'Archive');
+    await mkdir(archive);
+    await writeFile(path.join(archive, `${uuid}.exnf`), '');
+    const plan = await f.controller.check(f.context);
+    expect(plan.errors).toEqual([]);
+    const scan = await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'filtered' });
+    const validate = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      locations.observed(scan.external);
+    });
+
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow(archive);
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+    expect(await readFile(path.join(f.vault, f.context.notePath), 'utf8')).toBe(f.content);
+  });
+  it('stops marker creation when Status rediscovers a copy at a previously checked location', async () => {
+    const f = await fixture();
+    const locations = trackLocations(f);
+    const archive = path.join(f.external, 'Archive');
+    const marker = path.join(archive, `${uuid}.exnf`);
+    const saved = path.join(archive, 'saved');
+    await mkdir(archive);
+    await writeFile(marker, 'original');
+    locations.observed((await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'filtered' })).external);
+    await rename(marker, saved);
+    const plan = await f.controller.check(f.context);
+    expect(plan.errors).toEqual([]);
+    expect(plan.repairContext.knownFolders).toContain(archive);
+
+    const validate = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockImplementationOnce(async () => {
+      await rename(saved, marker);
+      locations.observed((await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'filtered' })).external);
+    });
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow(archive);
+    expect(validate).toHaveBeenCalledTimes(2);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+    expect(await readFile(marker, 'utf8')).toBe('original');
+    expect(await readFile(path.join(f.vault, f.context.notePath), 'utf8')).toBe(f.content);
+  });
+  it('offers inspection only for verified copies and checks again on click', async () => {
+    const f = await fixture();
+    buttons.length = 0;
+    message.mockClear();
+    const copy = path.join(f.external, 'Archive');
+    const child = path.join(f.target, 'Child');
+    const other = '223e4567-e89b-42d3-a456-426614174000';
+    await mkdir(child);
+    await mkdir(copy);
+    await writeFile(path.join(child, `${other}.exnf`), '');
+    await writeFile(path.join(f.external, `${uuid}.exnf`), '');
+    const marker = path.join(copy, `${uuid}.exnf`);
+    await writeFile(marker, '');
+    const open = vi.spyOn(f.host, 'openFolder');
+    await f.controller.preview(f.context.notePath, f.target, [f.external, child, copy]);
+    const actions = buttons.filter((button) => button.text.startsWith('Inspect'));
+    expect(actions).toHaveLength(1);
+    actions[0]!.onclick?.();
+    await vi.waitFor(() => {
+      expect(open).toHaveBeenCalledExactlyOnceWith(copy);
+    });
+    await rm(marker);
+    actions[0]!.onclick?.();
+    await vi.waitFor(() => {
+      expect(message).toHaveBeenLastCalledWith(expect.stringContaining('changed'));
+    });
+    expect(open).toHaveBeenCalledOnce();
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+  });
+
+  it('checks the physical Status selection against the directory derived for marker repair', async () => {
+    const f = await fixture();
+    const name = 'Caf\u00e9';
+    const notePath = `${name}.md`;
+    const expected = path.join(f.external, name);
+    const selected = path.join(f.external, name.normalize('NFD'));
+    await rename(path.join(f.vault, f.context.notePath), path.join(f.vault, notePath));
+    await mkdir(selected);
+    const scan = await scanAdoptionAudit(f.vault, f.external, { statusScanMode: 'unfiltered' });
+    const row = buildLeafReport(scan).tree?.find((item) => item.relativePath.normalize('NFC') === name);
+    expect(row?.folderPath).toBeDefined();
+    await mkdir(expected, { recursive: true });
+    const context = { ...f.context, notePath, targetPath: row!.folderPath };
+    const distinct = (await readdir(f.external)).filter((entry) => entry.normalize('NFC') === name).length === 2;
+    if (distinct) {
+      await expect(f.controller.check(context)).rejects.toThrow('different directories');
+      expect(await readdir(expected)).toEqual([]);
+      expect(await readdir(selected)).toEqual([]);
+      expect(await f.controller.pending()).toEqual([]);
+    } else {
+      await f.controller.execute(await f.controller.check(context));
+      expect(await readdir(selected)).toEqual([`${uuid}.exnf`]);
+    }
+  });
+
+  it.each(['confirmation', 'write'])('refuses a replacement directory at the same path at %s', async (when) => {
+    const f = await fixture();
+    await rename(f.target, path.join(f.external, 'Repository'));
+    await mkdir(f.target);
+    const plan = await f.controller.check(f.context);
+    const original = path.join(f.external, 'Previous');
+    async function replace(): Promise<void> {
+      await rename(f.target, original);
+      await mkdir(f.target);
+    }
+    if (when === 'confirmation') {
+      await replace();
+    }
+    const validate = vi.fn<() => Promise<void>>().mockResolvedValueOnce(undefined).mockImplementationOnce(replace);
+    await expect(f.controller.execute(plan, undefined, undefined, validate)).rejects.toThrow('directory changed');
+    expect(await readdir(f.target)).toEqual([]);
+    expect(await readdir(original)).not.toContain(`${uuid}.exnf`);
+  });
+
+  it('rechecks physically distinct folders even when their Unicode spelling normalizes to the same target', async () => {
+    const f = await fixture();
+    const name = 'Caf\u00e9';
+    const notePath = `${name}.md`;
+    const targetPath = path.join(f.external, name);
+    const other = targetPath.normalize('NFD');
+    await mkdir(targetPath);
+    await mkdir(other, { recursive: true });
+    await writeFile(path.join(other, `${uuid}.exnf`), '');
+    await rm(path.join(f.vault, f.context.notePath));
+    await writeFile(path.join(f.vault, notePath), f.content);
+    const plan = await f.controller.check({ ...f.context, knownFolders: [other], notePath, targetPath });
+    if ((await readdir(targetPath)).length) {
+      expect(plan.knownMatches).toEqual([]);
+      expect(plan.markerPresent).toBe(true);
+    } else {
+      expect(plan.knownMatches).toEqual([other]);
+      await expect(f.controller.execute(plan)).rejects.toThrow(other);
+      expect(await readdir(targetPath)).toEqual([]);
+    }
+  });
+
+  it('blocks a formerly known legacy marker that can no longer be parsed', async () => {
+    const f = await fixture();
+    const folder = path.join(f.external, 'Old');
+    await mkdir(folder);
+    await writeFile(path.join(folder, '.exnf'), 'broken');
+    await expect(f.controller.check({ ...f.context, knownFolders: [folder] })).rejects.toThrow(folder);
+    expect(await readdir(f.target)).not.toContain(`${uuid}.exnf`);
+  });
+
   it('accepts a concurrently created matching marker without rewriting its opaque contents', async () => {
     const f = await fixture();
     const plan = await f.controller.check(f.context);

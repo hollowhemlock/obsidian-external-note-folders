@@ -12,7 +12,8 @@ import {
 import { formatIgnoredDirectoryWarnings } from './externalRootIgnore.ts';
 import {
   buildExistingIdentifiedNoteTargets,
-  findIdentifiedNoteConflict
+  findIdentifiedNoteConflict,
+  logicalNoteIdentity
 } from './identifiedNoteTargets.ts';
 import {
   deriveExternalFolderPath,
@@ -27,6 +28,7 @@ const RESIDUAL_SAMPLE_LIMIT = 5;
 const REPORT_SAMPLE_LIMIT = 5;
 
 export interface AdoptionAdoptRow {
+  directoryId?: string;
   externalFolder: string;
   folderPath: string;
   kind: 'adopt';
@@ -51,11 +53,13 @@ export type AdoptionBlockedNoteReason =
   | 'duplicate-note-target'
   | 'duplicate-target-directory'
   | 'ignored-target'
+  | 'known-marker-conflict'
   | 'target-already-bound'
   | 'target-already-identified'
   | 'target-contains-skipped-directory'
   | 'target-has-malformed-marker'
-  | 'target-skipped';
+  | 'target-skipped'
+  | 'unsafe-target';
 
 export interface AdoptionBlockedNoteRow {
   externalFolder: null | string;
@@ -64,6 +68,8 @@ export interface AdoptionBlockedNoteRow {
   notePath: string;
   reason: AdoptionBlockedNoteReason;
 }
+
+export type AdoptionConflict = Pick<AdoptionBlockedNoteRow, 'message' | 'reason'>;
 
 export interface AdoptionPlan {
   errors: string[];
@@ -146,6 +152,7 @@ interface RelevantFolderIndex {
 
 export function buildExactPathAdoptionPlan(input: {
   externalScan: ExternalScanResult;
+  knownConflicts?: ReadonlyMap<string, AdoptionConflict>;
   mutationSequence: number;
   notePaths: readonly string[];
   vaultScan: VaultScanResult;
@@ -154,7 +161,7 @@ export function buildExactPathAdoptionPlan(input: {
   const notices = buildNotices(input.externalScan);
   const warnings = buildWarnings(input.vaultScan, input.externalScan);
   const planningResult = errors.length === 0
-    ? buildAdoptionRows(input.notePaths, input.vaultScan, input.externalScan)
+    ? finishAuditSteps(buildAdoptionRowsSteps(input.notePaths, input.vaultScan, input.externalScan, true, input.knownConflicts))
     : buildEmptyPlanningResult();
   const sortedRows = sortRows(planningResult.rows);
   const summary = buildSummary(errors, warnings, sortedRows, planningResult, input.externalScan.ignoredDirectories.length);
@@ -260,7 +267,8 @@ export function groupAdoptionBlockedRows(rows: readonly AdoptionBlockedNoteRow[]
 export function haveSameAdoptionRows(left: AdoptionPlan, right: AdoptionPlan): boolean {
   const leftRows = getAdoptionRows(left).map(toAdoptionRowIdentity).sort();
   const rightRows = getAdoptionRows(right).map(toAdoptionRowIdentity).sort();
-  return leftRows.length === rightRows.length
+  return left.externalRootPath === right.externalRootPath
+    && leftRows.length === rightRows.length
     && leftRows.every((leftRow, index) => leftRow === rightRows[index]);
 }
 
@@ -271,19 +279,12 @@ function addMarkerUuid(markerUuidsByFolderIdentity: Map<string, string[]>, folde
   markerUuidsByFolderIdentity.set(folderIdentity, [...new Set(markerUuids)].sort());
 }
 
-function buildAdoptionRows(
-  notePaths: readonly string[],
-  vaultScan: VaultScanResult,
-  externalScan: ExternalScanResult
-): AdoptionPlanningResult {
-  return finishAuditSteps(buildAdoptionRowsSteps(notePaths, vaultScan, externalScan));
-}
-
 function* buildAdoptionRowsSteps(
   notePaths: readonly string[],
   vaultScan: VaultScanResult,
   externalScan: ExternalScanResult,
-  includeResidual = true
+  includeResidual: boolean,
+  knownConflicts?: ReadonlyMap<string, AdoptionConflict>
 ): Generator<void, AdoptionPlanningResult> {
   const {
     blockedRows,
@@ -369,7 +370,7 @@ function* buildAdoptionRowsSteps(
       continue;
     }
 
-    const identifiedNoteConflict = findIdentifiedNoteConflict(context.identifiedNoteTargets, noteCandidate.identity);
+    const identifiedNoteConflict = findIdentifiedNoteConflict(context.identifiedNoteTargets, noteCandidate.identity, noteCandidate.notePath);
     if (identifiedNoteConflict) {
       rows.push({
         externalFolder: noteCandidate.externalFolder,
@@ -435,12 +436,8 @@ function* buildAdoptionRowsSteps(
       continue;
     }
 
-    rows.push({
-      externalFolder: noteCandidate.externalFolder,
-      folderPath: directoryCandidate.folderPath,
-      kind: 'adopt',
-      notePath: noteCandidate.notePath
-    });
+    const { folderPath } = directoryCandidate;
+    rows.push(classifyExactMatch(noteCandidate, folderPath, knownConflicts?.get(folderPath)));
   }
 
   if (!includeResidual) {
@@ -455,7 +452,7 @@ function* buildAdoptionRowsSteps(
     .filter((markerIdentity) => markerIdentity.kind === 'valid')
     .map((markerIdentity) => markerIdentity.identity);
   const existingBindingIdentities = new Set([
-    ...context.identifiedNoteTargets.map((target) => target.identity),
+    ...context.identifiedNoteTargets.flatMap((target) => target.identified && target.identity !== null ? [target.identity] : []),
     ...validMarkerIdentities
   ]);
   const prunedFolderIndex = buildRelevantFolderIndex(
@@ -696,6 +693,12 @@ function buildWarnings(vaultScan: VaultScanResult, externalScan: ExternalScanRes
   ].sort();
 }
 
+function classifyExactMatch({ externalFolder, notePath }: NoteCandidate, folderPath: string, conflict?: AdoptionConflict): AdoptionPlanRow {
+  return conflict
+    ? { ...conflict, externalFolder, kind: 'blocked-note', notePath }
+    : { externalFolder, folderPath, kind: 'adopt', notePath };
+}
+
 function findAncestorMarkerConflict(markerIdentities: readonly MarkerIdentity[], targetIdentity: string): MarkerIdentity | null {
   return markerIdentities.find((markerIdentity) =>
     markerIdentity.identity !== targetIdentity
@@ -716,9 +719,16 @@ function findExactMarkerConflict(markerIdentities: readonly MarkerIdentity[], ta
 
 function* findSuppressedCandidateIdentitySteps(noteCandidates: readonly NoteCandidate[]): Generator<void, Set<string>> {
   const candidateIdentities = new Set(noteCandidates.map((candidate) => candidate.identity));
+  const logicalToPhysical = new Map(noteCandidates.map((candidate) => [logicalNoteIdentity(candidate.notePath), candidate.identity]));
   const suppressedIdentities = new Set<string>();
-  for (const candidateIdentity of candidateIdentities) {
+  for (const [logical, candidateIdentity] of logicalToPhysical) {
     yield;
+    for (const ancestor of getAncestorOrSelfIdentities(logical).slice(1)) {
+      const physical = logicalToPhysical.get(normalizePathForIdentity(ancestor));
+      if (physical) {
+        suppressedIdentities.add(physical);
+      }
+    }
     for (const ancestorIdentity of getAncestorOrSelfIdentities(candidateIdentity).slice(1)) {
       const normalizedAncestorIdentity = normalizePathForIdentity(ancestorIdentity);
       if (candidateIdentities.has(normalizedAncestorIdentity)) {
@@ -933,5 +943,5 @@ function sortRows(rows: AdoptionPlanRow[]): AdoptionPlanRow[] {
 }
 
 function toAdoptionRowIdentity(row: AdoptionAdoptRow): string {
-  return `${row.notePath}\0${normalizePathForIdentity(row.folderPath)}`;
+  return JSON.stringify([row.notePath, row.folderPath, row.directoryId]);
 }

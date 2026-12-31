@@ -40,6 +40,9 @@ export type EnsureExpectedBoundExternalFolderResult =
 export interface ExpectedExternalFolderInput {
   externalRootPath: string;
   notePath: string;
+  observed?: MarkerObserver;
+  rejectNonFileMarkers?: boolean;
+  selectedFolder?: string;
   uuid: string;
 }
 
@@ -60,24 +63,47 @@ export interface WriteExpectedMarkerIfUnmarkedResult {
 export interface WriteMarkerToExistingUnmarkedFolderInput {
   externalRootPath: string;
   folderPath: string;
+  selectedDirectoryId?: string;
   uuid: string;
 }
 
 interface FolderMarkerInspection {
+  hasMarkerEvidence: boolean;
   malformedMarker: { markerPath: string; message: string } | null;
   markerConflict: { markerPath: string; message: string } | null;
-  matchingMarkerPath: null | string;
-  otherUuids: string[];
+  uuids: string[];
+}
+
+type MarkerObserver = (folder: string, uuids: string[]) => void;
+
+export async function assertDirectoryUnchanged(folder: string, expectedId: string | undefined): Promise<void> {
+  if (expectedId !== undefined && await navigationDirectoryId(folder) !== expectedId) {
+    throw new Error('The selected directory changed. Preview again.');
+  }
 }
 
 export async function assertExpectedMarkerMatches(input: ExpectedExternalFolderInput): Promise<void> {
   const inspection = await inspectExpectedExternalFolder(input);
-  if (inspection.kind !== 'bound' && inspection.kind !== 'bound-with-additional-markers') {
+  if (inspection.kind === 'bound-with-additional-markers') {
+    throw new Error(`Expected external folder contains additional marker UUID(s): ${inspection.additionalMarkerUuids.join(', ')}`);
+  }
+  if (inspection.kind !== 'bound') {
     if (inspection.kind === 'unmarked') {
       throw new Error(`Expected external folder marker is missing: ${inspection.folderPath}`);
     }
 
     throwExpectedInspectionError(inspection);
+  }
+}
+
+/** Normalized path equality alone does not authorize writing to a different directory. */
+export async function assertSelectedDirectory(root: string, selected: string, expected: string): Promise<void> {
+  if (selected === expected) {
+    return; // The caller already inspected this exact path.
+  }
+  await assertExistingPathHasNoSymlinks(root, selected, 'Selected external folder path');
+  if (!await sameDirectory(selected, expected)) {
+    throw new Error(`The selected folder and expected folder are different directories: ${selected} and ${expected}.`);
   }
 }
 
@@ -124,25 +150,17 @@ export async function inspectExpectedExternalFolder(
 ): Promise<ExpectedExternalFolderInspection> {
   const canonicalRootPath = await resolveExternalRootPath(input.externalRootPath);
   const targetFolderPath = deriveExternalFolderPath(input.notePath, canonicalRootPath);
-  const targetStat = await tryLstat(targetFolderPath);
-  if (!targetStat) {
+  if (!await checkedDirectoryExists(canonicalRootPath, targetFolderPath, 'Derived external folder path')) {
     return {
       folderPath: targetFolderPath,
       kind: 'missing'
     };
   }
 
-  await assertExistingPathHasNoSymlinks(canonicalRootPath, targetFolderPath, 'Derived external folder path');
-
-  if (targetStat.isSymbolicLink()) {
-    throw new Error(`External folder path crosses a symbolic link or reparse point: ${targetFolderPath}`);
+  const markerInspection = await inspectFolderMarkers(targetFolderPath, input);
+  if (input.selectedFolder !== undefined) {
+    await assertSelectedDirectory(canonicalRootPath, input.selectedFolder, targetFolderPath);
   }
-
-  if (!targetStat.isDirectory()) {
-    throw new Error(`Derived external folder path is already occupied: ${targetFolderPath}`);
-  }
-
-  const markerInspection = await inspectFolderMarkers(targetFolderPath, input.uuid);
   if (markerInspection.markerConflict) {
     return {
       folderPath: targetFolderPath,
@@ -161,10 +179,10 @@ export async function inspectExpectedExternalFolder(
     };
   }
 
-  if (markerInspection.matchingMarkerPath) {
-    if (markerInspection.otherUuids.length > 0) {
+  if (markerInspection.uuids.includes(input.uuid)) {
+    if (markerInspection.uuids.length > 1) {
       return {
-        additionalMarkerUuids: markerInspection.otherUuids,
+        additionalMarkerUuids: markerInspection.uuids.filter((uuid) => uuid !== input.uuid),
         folderPath: targetFolderPath,
         kind: 'bound-with-additional-markers'
       };
@@ -176,11 +194,11 @@ export async function inspectExpectedExternalFolder(
     };
   }
 
-  if (markerInspection.otherUuids.length > 0) {
+  if (markerInspection.uuids.length > 0) {
     return {
       folderPath: targetFolderPath,
       kind: 'mismatched-marker',
-      markerUuid: markerInspection.otherUuids.join(', ')
+      markerUuid: markerInspection.uuids.join(', ')
     };
   }
 
@@ -188,6 +206,100 @@ export async function inspectExpectedExternalFolder(
     folderPath: targetFolderPath,
     kind: 'unmarked'
   };
+}
+
+export async function inspectFolderMarkers(
+  folderPath: string,
+  options: { observed?: MarkerObserver | undefined; rejectNonFileMarkers?: boolean }
+): Promise<FolderMarkerInspection> {
+  const entries = await readdir(folderPath, {
+    encoding: 'utf8',
+    withFileTypes: true
+  });
+  const parsedMarkers: ParsedExnfMarkerFile[] = [];
+  let malformedMarker: FolderMarkerInspection['malformedMarker'] = null;
+
+  for (const entry of entries) {
+    if (!entry.isFile() && !options.rejectNonFileMarkers) {
+      continue;
+    }
+
+    const markerPath = path.join(folderPath, entry.name);
+    try {
+      const fileNameResult = classifyExnfMarkerFileName(entry.name);
+      if (fileNameResult.kind === 'not-marker') {
+        continue;
+      }
+      if (!entry.isFile() || entry.isSymbolicLink()) {
+        throw new Error('Marker path is not a regular file.');
+      }
+
+      const marker = fileNameResult.kind === 'uuid-named'
+        ? parseUuidNamedExnfMarkerFile(entry.name)
+        : parseLegacyExnfMarkerFile(entry.name, await readFile(markerPath, 'utf8'));
+      parsedMarkers.push({
+        format: marker.format,
+        markerPath,
+        uuid: marker.uuid
+      });
+    } catch (error: unknown) {
+      malformedMarker ??= { markerPath, message: toError(error).message };
+    }
+  }
+
+  // Retain every positive observation even if another marker prevents opening this folder.
+  const uuids = [...new Set(parsedMarkers.map((marker) => marker.uuid))].sort();
+  options.observed?.(folderPath, uuids);
+  const legacyMarkerConflict = findLegacyMarkerConflict(parsedMarkers);
+  return {
+    hasMarkerEvidence: entries.some((entry) => entry.name.toLowerCase().endsWith('.exnf')),
+    malformedMarker,
+    markerConflict: legacyMarkerConflict
+      ? {
+        markerPath: legacyMarkerConflict.legacyMarkerPath,
+        message: formatLegacyMarkerConflictMessage(legacyMarkerConflict)
+      }
+      : null,
+    uuids
+  };
+}
+
+/** Inspect only this directory. Never infer an unmarked folder from unreadable marker evidence. */
+export async function inspectNavigationFolder(
+  root: string,
+  absolutePath: string,
+  observed?: MarkerObserver
+): Promise<{ exists: boolean; uuids: string[] }> {
+  if (!await navigationFolderExists(root, absolutePath)) {
+    return { exists: false, uuids: [] };
+  }
+  return { exists: true, uuids: await readNavigationMarkerUuids(absolutePath, observed) };
+}
+
+/** Recheck root-level conflict evidence without admitting the root as a folder destination. */
+export async function inspectRootMarkerUuids(root: string, observed?: MarkerObserver): Promise<string[]> {
+  if (await resolveExternalRootPath(root) !== root) {
+    throw new Error('External root changed during inspection.');
+  }
+  return readNavigationMarkerUuids(root, observed);
+}
+
+/** Compare only verified directories. Case variants can name one physical folder or two. */
+export async function navigationDirectoryId(folder: string): Promise<string> {
+  const info = await lstat(folder, { bigint: true });
+  if (!info.isDirectory()) {
+    throw new Error(`Folder changed during inspection: ${folder}`);
+  }
+  return info.ino ? `${String(info.dev)}:${String(info.ino)}` : realpath(folder);
+}
+
+/** A supporting note's competing path needs only a directory check, never a listing. */
+export async function navigationFolderExists(root: string, absolutePath: string): Promise<boolean> {
+  if (!path.isAbsolute(absolutePath) || absolutePath.split(/[\\/]/u).includes('..')) {
+    throw new Error(`Expected an absolute folder path without parent traversal: ${absolutePath}`);
+  }
+  const canonicalRoot = await resolveExternalRootPath(root);
+  return checkedDirectoryExists(canonicalRoot, absolutePath, 'External folder path');
 }
 
 export async function openExternalFolderInFileManager(folderPath: string): Promise<void> {
@@ -228,10 +340,22 @@ export async function resolveExternalRootPath(externalRootPath: string): Promise
   return await realpath(trimmedRootPath);
 }
 
+export async function sameDirectory(folder: string, target: string): Promise<boolean> {
+  try {
+    return await navigationDirectoryId(folder) === await navigationDirectoryId(target);
+  } catch (error: unknown) {
+    if (isMissingFileError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 export async function writeExpectedMarkerIfMissingOrMatching(
-  input: ExpectedExternalFolderInput
+  input: { beforeWrite?: () => void; selectedDirectoryId?: string } & ExpectedExternalFolderInput
 ): Promise<WriteExpectedMarkerIfUnmarkedResult> {
   const inspection = await inspectExpectedExternalFolder(input);
+  await assertDirectoryUnchanged(inspection.folderPath, input.selectedDirectoryId);
   if (inspection.kind === 'bound') {
     return {
       folderPath: inspection.folderPath,
@@ -247,6 +371,7 @@ export async function writeExpectedMarkerIfMissingOrMatching(
     throwExpectedInspectionError(inspection);
   }
 
+  input.beforeWrite?.();
   await writeNewMarkerFile(buildMarkerPath(inspection.folderPath, input.uuid), input.uuid);
   return {
     folderPath: inspection.folderPath,
@@ -293,6 +418,7 @@ export async function writeMarkerToExistingUnmarkedFolder(
     throw new Error(`External folder is already marked: ${folderPath}`);
   }
 
+  await assertDirectoryUnchanged(folderPath, input.selectedDirectoryId);
   await writeNewMarkerFile(buildMarkerPath(folderPath, input.uuid), input.uuid);
   return {
     folderPath,
@@ -317,6 +443,9 @@ async function assertExistingPathHasNoSymlinks(
     const stat = await lstat(currentPath);
     if (stat.isSymbolicLink()) {
       throw new Error(`External folder path crosses a symbolic link or reparse point: ${currentPath}`);
+    }
+    if (!stat.isDirectory()) {
+      throw new Error(`${pathDescription} is already occupied: ${currentPath}`);
     }
   }
 }
@@ -348,16 +477,25 @@ function buildMarkerPath(folderPath: string, uuid: string): string {
   return path.join(folderPath, buildExnfMarkerFileName(uuid));
 }
 
+/** Walk from the root so a missing final component cannot conceal a linked parent. */
+async function checkedDirectoryExists(root: string, folder: string, description: string): Promise<boolean> {
+  try {
+    await assertExistingPathHasNoSymlinks(root, folder, description);
+    return true;
+  } catch (error: unknown) {
+    if (isMissingFileError(error)) {
+      return false;
+    }
+    throw error;
+  }
+}
+
 async function folderHasMarkerFile(folderPath: string): Promise<boolean> {
   const entries = await readdir(folderPath, {
     encoding: 'utf8',
     withFileTypes: true
   });
   return entries.some((entry) => {
-    if (!entry.isFile()) {
-      return false;
-    }
-
     try {
       return classifyExnfMarkerFileName(entry.name).kind !== 'not-marker';
     } catch {
@@ -390,67 +528,6 @@ function getOpenCommand(): { arguments: string[]; detached: boolean; file: strin
   };
 }
 
-async function inspectFolderMarkers(folderPath: string, expectedUuid: string): Promise<FolderMarkerInspection> {
-  const entries = await readdir(folderPath, {
-    encoding: 'utf8',
-    withFileTypes: true
-  });
-  const parsedMarkers: ParsedExnfMarkerFile[] = [];
-  const otherUuids = new Set<string>();
-  let matchingMarkerPath: null | string = null;
-
-  for (const entry of entries) {
-    if (!entry.isFile()) {
-      continue;
-    }
-
-    const markerPath = path.join(folderPath, entry.name);
-    try {
-      const fileNameResult = classifyExnfMarkerFileName(entry.name);
-      if (fileNameResult.kind === 'not-marker') {
-        continue;
-      }
-
-      const marker = fileNameResult.kind === 'uuid-named'
-        ? parseUuidNamedExnfMarkerFile(entry.name)
-        : parseLegacyExnfMarkerFile(entry.name, await readFile(markerPath, 'utf8'));
-      parsedMarkers.push({
-        format: marker.format,
-        markerPath,
-        uuid: marker.uuid
-      });
-      if (marker.uuid === expectedUuid) {
-        matchingMarkerPath = markerPath;
-      } else {
-        otherUuids.add(marker.uuid);
-      }
-    } catch (error: unknown) {
-      return {
-        malformedMarker: {
-          markerPath,
-          message: toError(error).message
-        },
-        markerConflict: null,
-        matchingMarkerPath,
-        otherUuids: [...otherUuids].sort()
-      };
-    }
-  }
-
-  const legacyMarkerConflict = findLegacyMarkerConflict(parsedMarkers);
-  return {
-    malformedMarker: null,
-    markerConflict: legacyMarkerConflict
-      ? {
-        markerPath: legacyMarkerConflict.legacyMarkerPath,
-        message: formatLegacyMarkerConflictMessage(legacyMarkerConflict)
-      }
-      : null,
-    matchingMarkerPath,
-    otherUuids: [...otherUuids].sort()
-  };
-}
-
 function isMissingFileError(error: unknown): boolean {
   return (
     typeof error === 'object'
@@ -467,6 +544,15 @@ function isPathAlreadyExistsError(error: unknown): boolean {
     && 'code' in error
     && error.code === 'EEXIST'
   );
+}
+
+async function readNavigationMarkerUuids(folder: string, observed?: MarkerObserver): Promise<string[]> {
+  const markers = await inspectFolderMarkers(folder, { observed, rejectNonFileMarkers: true });
+  const issue = markers.markerConflict ?? markers.malformedMarker;
+  if (issue) {
+    throw new Error(`Cannot verify external folder marker at ${issue.markerPath}: ${issue.message}`);
+  }
+  return markers.uuids;
 }
 
 function throwExpectedInspectionError(

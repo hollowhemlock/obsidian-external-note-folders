@@ -83,6 +83,37 @@ export class PluginSettingsTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName('Show enclosing folder notices')
+      .setDesc('Explain which note supplied the binding. Conflicting destinations and warnings always appear.')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.showInheritedNotices !== false).onChange(async (enabled) => {
+          this.plugin.settings.showInheritedNotices = enabled;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Search automatically for moved folders')
+      .setDesc('Skip the question before searching the external root for a missing identifier. You can cancel a search while editing.')
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.automaticFolderSearch === true).onChange(async (enabled) => {
+          this.plugin.settings.automaticFolderSearch = enabled;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName('Default note layout')
+      .setDesc('Choose where to create or move a note. You can change this choice in the preview.')
+      .addDropdown((dropdown) =>
+        dropdown.addOption('beside', 'Beside folder').addOption('inside', 'Inside folder')
+          .setValue(this.plugin.settings.noteLayout ?? 'beside').onChange(async (value) => {
+            this.plugin.settings.noteLayout = value === 'inside' ? 'inside' : 'beside';
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName('Dry-run reconcile by default')
       .setDesc('Show a reconcile plan before any external folders can be moved.')
       .addToggle((toggle) => {

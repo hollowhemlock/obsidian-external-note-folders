@@ -1,5 +1,6 @@
 import type { App } from 'obsidian';
 
+import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type { SetupPlan } from '../core/setupPlan.ts';
 
 import { getExnfFrontmatterValue } from '../core/frontmatter.ts';
@@ -7,6 +8,7 @@ import {
   buildAdoptionResumeSnapshot,
   buildGroupAdoptionPlan
 } from '../core/groupAdoption.ts';
+import { tryExternalIdentity } from '../core/identifiedNoteTargets.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -22,6 +24,7 @@ export async function checkSetupAdoption(app: App, input: {
   knownMarkerPaths: readonly string[];
   mutationSequence: number;
   notePath: string;
+  observed?: (snapshot: AuditSnapshot) => void;
   resume?: boolean;
   sourceContent?: string;
   templatePatterns: readonly string[];
@@ -30,6 +33,7 @@ export async function checkSetupAdoption(app: App, input: {
 }): Promise<SetupPlan> {
   const target = deriveExternalFolderPath(input.notePath, input.externalRoot);
   const { inspectionPolicy, snapshot } = await inspectAdoption({ ...input, targets: [target] });
+  input.observed?.(snapshot);
   const content = await app.vault.adapter.read(input.notePath);
   const source = input.sourceContent ?? content;
   const identity = getExnfFrontmatterValue(readRepairFrontmatter(content));
@@ -58,9 +62,7 @@ export async function checkSetupAdoption(app: App, input: {
     uuid
   });
   if (
-    plan.descendants.some((note) =>
-      snapshot.folders.some((folder) => normalizePathForIdentity(folder) === normalizePathForIdentity(deriveExternalFolderPath(note, snapshot.externalRoot)))
-    )
+    plan.descendants.some((note) => snapshot.folders.some((folder) => normalizePathForIdentity(folder) === tryExternalIdentity(note, snapshot.externalRoot)))
   ) {
     throw new Error('A deeper exact note/folder candidate must be set up first.');
   }

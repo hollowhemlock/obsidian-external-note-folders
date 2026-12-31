@@ -7,6 +7,12 @@ import type { AuditSnapshot } from './auditTypes.ts';
 import { isIntentionalExclusion } from './adoptionPolicy.ts';
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
 import {
+  logicalNoteIdentity,
+  tryExternalIdentity
+} from './identifiedNoteTargets.ts';
+import { navigationOwnerPaths } from './navigationOwnerPaths.ts';
+import { assertDistinctBindingPaths } from './notePathConflict.ts';
+import {
   assertPathIsWithinRoot,
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -20,6 +26,8 @@ export interface AdoptionNoteChoice {
 export interface GroupAdoptionPlan {
   aliases: null | string[];
   descendants: string[];
+  /** Physical directory selected at preview. Older journals contain only the path. */
+  directoryId?: string;
   expectedFolder: string;
   externalRoot: string;
   folderPath: string;
@@ -34,6 +42,7 @@ export interface GroupAdoptionPlan {
   vaultRoot: string;
   warnings: string[];
 }
+export type NoteLayout = 'beside' | 'inside';
 export function aliasesWithPreviousName(value: unknown, basename: string): string[] {
   let aliases = value;
   if (value === undefined) {
@@ -69,6 +78,7 @@ export function buildGroupAdoptionPlan(input: {
   folderPath: string;
   ignorePatterns: string[];
   inspectionPolicy?: AdoptionInspectionPolicy;
+  layout?: NoteLayout;
   move: boolean;
   mutationSequence: number;
   note: AdoptionNoteChoice | null;
@@ -84,7 +94,7 @@ export function buildGroupAdoptionPlan(input: {
   if (matcher.errors.length || matcher.ignoresAbsoluteDirectoryPath(folderPath)) {
     throw new Error('Ignored target or invalid ignore settings. Change plugin settings before adoption.');
   }
-  const notePath = !note || input.move ? matchingNotePath(scan.externalRoot, folderPath) : note.path;
+  const notePath = !note || input.move ? matchingNotePath(scan.externalRoot, folderPath, input.layout) : note.path;
   const templateScope = validateTemplateScope(scan, notePath, note);
   const expectedFolder = deriveExternalFolderPath(notePath, scan.externalRoot);
   if ((!note || input.move) && normalizePathForIdentity(expectedFolder) !== normalizePathForIdentity(folderPath)) {
@@ -94,10 +104,12 @@ export function buildGroupAdoptionPlan(input: {
     throw new Error('The note-derived target is ignored. Change settings first.');
   }
   const { reusing, uuid } = resolveNoteIdentity(scan, note, input.uuid);
+  const sourcePath = note?.path ?? null;
+  assertDistinctBindingPaths(notePath, sourcePath, scan.notes.map((entry) => entry.relativePath), scan.externalRoot);
   const targets = [folderPath, expectedFolder];
   validateEvidence(scan, targets, uuid, reusing, !!input.inspectionPolicy);
-  const descendants = validateReservedTargets(scan, targets, note?.path, expectedFolder, folderPath);
-  const warnings: string[] = [];
+  const descendants = validateReservedTargets(scan, notePath, sourcePath, folderPath, expectedFolder);
+  const warnings = inheritanceWarnings(scan, sourcePath, notePath);
   if (normalizePathForIdentity(expectedFolder) !== normalizePathForIdentity(folderPath)) {
     warnings.push(`Neither item moves. Reconcile would target ${expectedFolder}.`);
     if (scan.folders.some((folder) => normalizePathForIdentity(folder) === normalizePathForIdentity(expectedFolder))) {
@@ -116,17 +128,24 @@ export function buildGroupAdoptionPlan(input: {
     ...(input.inspectionPolicy ? { inspectionPolicy: input.inspectionPolicy } : {}),
     mutationSequence: input.mutationSequence,
     notePath,
-    sourcePath: note?.path ?? null,
+    sourcePath,
     ...templateScope,
     uuid,
     vaultRoot: scan.vaultRoot,
     warnings
   };
 }
-export function matchingNotePath(root: string, folder: string): string {
-  assertPathIsWithinRoot(root, folder);
-  return `${path.relative(root, folder).split(path.sep).join('/')}.md`;
+/** The confirmed path is already journaled. Never consult the current preference on resume. */
+export function confirmedNoteLayout(plan: GroupAdoptionPlan): NoteLayout {
+  return plan.notePath === matchingNotePath(plan.externalRoot, plan.folderPath, 'inside') ? 'inside' : 'beside';
 }
+
+export function matchingNotePath(root: string, folder: string, layout: NoteLayout = 'beside'): string {
+  assertPathIsWithinRoot(root, folder);
+  const relative = path.relative(root, folder).split(path.sep).join('/');
+  return layout === 'inside' ? `${relative}/${path.basename(folder)}.md` : `${relative}.md`;
+}
+
 export function noteMatchReason(note: AdoptionNoteChoice, folder: string, root: string, search = ''): null | string {
   const name = path.basename(folder).toLowerCase();
   let aliases: string[] = [];
@@ -156,6 +175,21 @@ export function pathsOverlap(a: string, b: string): boolean {
   const left = normalizePathForIdentity(a);
   const right = normalizePathForIdentity(b);
   return left === right || left.startsWith(right + path.sep) || right.startsWith(left + path.sep);
+}
+function inheritanceWarnings(scan: AuditSnapshot, source: null | string, destination: string): string[] {
+  if (!source || source === destination) {
+    return [];
+  }
+  const supporting = scan.notes.find((entry) => {
+    if (entry.hasExnf || entry.relativePath === source || !entry.relativePath.endsWith('.md') || entry.relativePath.includes('\\')) {
+      return false;
+    }
+    const { enclosing } = navigationOwnerPaths(entry.relativePath, [source, destination], scan.externalRoot);
+    return enclosing.includes(source) && !enclosing.includes(destination);
+  });
+  return supporting
+    ? [`Only ${source} moves. Supporting notes such as ${supporting.relativePath} stay in place and may lose access through this binding.`]
+    : [];
 }
 function resolveNoteIdentity(scan: AuditSnapshot, note: AdoptionNoteChoice | null, proposed: string): { reusing: boolean; uuid: string } {
   const selected = note ? scan.notes.find((entry) => entry.relativePath === note.path) : undefined;
@@ -196,32 +230,37 @@ function validateEvidence(scan: AuditSnapshot, targets: string[], uuid: string, 
 }
 function validateReservedTargets(
   scan: AuditSnapshot,
-  targets: string[],
-  selectedPath: string | undefined,
-  expectedFolder: string,
-  folderPath: string
+  notePath: string,
+  selectedPath: null | string,
+  folderPath: string,
+  expectedFolder: string
 ): string[] {
   const descendants: string[] = [];
+  const logical = logicalNoteIdentity(notePath);
+  const logicalTargets = [logical];
+  const targets = [folderPath, expectedFolder];
+  if (selectedPath && selectedPath !== notePath) {
+    // The source receives its identity before the rename, and a failed rename can leave it there.
+    logicalTargets.push(logicalNoteIdentity(selectedPath));
+    targets.push(deriveExternalFolderPath(selectedPath, scan.externalRoot));
+  }
   for (const entry of scan.notes) {
-    if (entry.relativePath === selectedPath) {
+    if (entry.relativePath === selectedPath || !entry.relativePath.endsWith('.md')) {
       continue;
     }
-    let target: string;
-    try {
-      target = deriveExternalFolderPath(entry.relativePath, scan.externalRoot);
-    } catch {
-      continue;
+    const candidate = logicalNoteIdentity(entry.relativePath);
+    const target = tryExternalIdentity(entry.relativePath, scan.externalRoot);
+    if (
+      entry.hasExnf
+      && (logicalTargets.some((other) => pathsOverlap(candidate, other)) || (target !== null && targets.some((other) => pathsOverlap(target, other))))
+    ) {
+      throw new Error(`Identified or invalid note reserves this branch: ${entry.relativePath}`);
     }
-    if (targets.some((candidate) => pathsOverlap(target, candidate))) {
-      if (entry.hasExnf) {
-        throw new Error(`Identified or invalid note reserves this branch: ${entry.relativePath}`);
-      }
-      if (normalizePathForIdentity(target) === normalizePathForIdentity(expectedFolder)) {
-        throw new Error(`Another note derives the same target: ${entry.relativePath}`);
-      }
-      if (normalizePathForIdentity(target).startsWith(normalizePathForIdentity(folderPath) + path.sep)) {
-        descendants.push(entry.relativePath);
-      }
+    if (
+      target?.startsWith(normalizePathForIdentity(folderPath) + path.sep)
+      || candidate.startsWith(logical + path.sep)
+    ) {
+      descendants.push(entry.relativePath);
     }
   }
   return descendants;

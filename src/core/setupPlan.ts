@@ -8,6 +8,7 @@ import {
   buildExistingIdentifiedNoteTargets,
   findIdentifiedNoteConflict
 } from './identifiedNoteTargets.ts';
+import { findNotePathConflict } from './notePathConflict.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -23,6 +24,7 @@ export type SetupAction =
 export interface SetupPlan {
   action: SetupAction;
   adoptionSourceContent?: string;
+  directoryId?: string;
   errors: string[];
   externalRootPath: string;
   ignoredDirectoryCount: number;
@@ -42,6 +44,7 @@ export interface SetupTargetInspection {
   externalRootPath: string;
   ignoredDirectories: string[];
   legacyMarkerPaths: string[];
+  observedMarkers?: { folderPath: string; uuid: string }[];
   omissions?: import('./markerRepair.ts').MarkerRepairOmission[];
   skippedDirectories: string[];
   targetIgnored: boolean;
@@ -82,9 +85,14 @@ export function buildSetupPlan(input: {
   }
 
   const errors = collectTopologyErrors(inspection);
+  const conflict = findNotePathConflict(input.notePath, input.notePaths, inspection.externalRootPath);
+  if (conflict) {
+    errors.push(conflict.message);
+  }
   const reservation = findIdentifiedNoteConflict(
     buildExistingIdentifiedNoteTargets(input.vaultScan, inspection.externalRootPath),
-    normalizePathForIdentity(inspection.targetPath)
+    normalizePathForIdentity(inspection.targetPath),
+    input.notePath
   );
   if (reservation) {
     errors.push(reservation.message);
@@ -130,6 +138,23 @@ export function buildSetupPlan(input: {
   }
 
   return actionPlan(input, inspection, 'confirm-unmarked-adoption', null);
+}
+
+export function collectTopologyErrors(inspection: SetupTargetInspection): string[] {
+  const errors = [...inspection.errors];
+  if (inspection.targetIgnored) {
+    errors.push('The expected external folder is ignored by settings.');
+  }
+  if (inspection.ancestorMarkerPaths.length > 0) {
+    errors.push(`An ancestor folder already contains marker evidence: ${inspection.ancestorMarkerPaths.join(', ')}`);
+  }
+  if (inspection.descendantMarkerPaths.length > 0) {
+    errors.push(`A descendant folder already contains marker evidence: ${inspection.descendantMarkerPaths.join(', ')}`);
+  }
+  if (inspection.skippedDirectories.length > 0) {
+    errors.push('The expected folder contains unreadable or skipped evidence.');
+  }
+  return errors;
 }
 
 export function haveSameSetupPlan(left: SetupPlan, right: SetupPlan): boolean {
@@ -220,21 +245,4 @@ function blockPlan(
     targetPath: inspection?.targetPath ?? '',
     uuid: null
   };
-}
-
-function collectTopologyErrors(inspection: SetupTargetInspection): string[] {
-  const errors = [...inspection.errors];
-  if (inspection.targetIgnored) {
-    errors.push('The expected external folder is ignored by settings.');
-  }
-  if (inspection.ancestorMarkerPaths.length > 0) {
-    errors.push(`An ancestor folder already contains marker evidence: ${inspection.ancestorMarkerPaths.join(', ')}`);
-  }
-  if (inspection.descendantMarkerPaths.length > 0) {
-    errors.push(`A descendant folder already contains marker evidence: ${inspection.descendantMarkerPaths.join(', ')}`);
-  }
-  if (inspection.skippedDirectories.length > 0) {
-    errors.push('The expected folder contains unreadable or skipped evidence.');
-  }
-  return errors;
 }

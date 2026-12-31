@@ -6,14 +6,21 @@ import {
 } from 'obsidian';
 
 import type { CommandProgressOptions } from './CommandProgressModal.ts';
-import type { AdoptionPlan } from './core/adoptionPlan.ts';
+import type {
+  AdoptionAdoptRow,
+  AdoptionConflict,
+  AdoptionPlan
+} from './core/adoptionPlan.ts';
 import type { ExnfFrontmatterValue } from './core/frontmatter.ts';
 import type {
   OpenExternalFolderRecoveryPlan,
   OpenRecoveryCandidateRow
 } from './core/openExternalFolderRecovery.ts';
+import type { ReconcileMoveRow } from './core/reconcilePlan.ts';
 import type { SetupPlan } from './core/setupPlan.ts';
 import type { ReportContext } from './modalReport.ts';
+import type { ExternalScanControl } from './obsidian/ExternalScanCoordinator.ts';
+import type { RecoveryActions } from './obsidian/FolderNavigation.ts';
 import type { MarkerRepairHost } from './obsidian/MarkerRepairController.ts';
 import type { PluginSettings } from './PluginSettings.ts';
 import type { AdoptionExecutionOperations } from './storage/adoptionExecutor.ts';
@@ -28,6 +35,7 @@ import { CommandProgressModal } from './CommandProgressModal.ts';
 import {
   buildExactPathAdoptionPlan,
   buildExactPathCandidateIdentities,
+  getAdoptionRows,
   haveSameAdoptionRows
 } from './core/adoptionPlan.ts';
 import { sameAdoptionScope } from './core/adoptionPolicy.ts';
@@ -35,23 +43,31 @@ import { buildDriftReport } from './core/driftReport.ts';
 import { getExnfFrontmatterValue } from './core/frontmatter.ts';
 import {
   buildExistingIdentifiedNoteTargets,
-  findIdentifiedNoteConflict
+  findIdentifiedNoteConflict,
+  overlappingNotePaths
 } from './core/identifiedNoteTargets.ts';
 import {
   buildMarkerMigrationPlan,
   haveSameMarkerMigrationRows
 } from './core/markerMigrationPlan.ts';
+import { markerOwnershipErrors } from './core/markerRepair.ts';
 import { buildMovedFolderSuggestionReport } from './core/movedFolderSuggestions.ts';
-import { chooseInitialOpenExternalFolderAction } from './core/openExternalFolderFlow.ts';
-import { buildOpenExternalFolderRecoveryPlan } from './core/openExternalFolderRecovery.ts';
-import { normalizePathForIdentity } from './core/pathPolicy.ts';
+import { findNotePathConflict } from './core/notePathConflict.ts';
+import {
+  deriveExternalFolderPath,
+  normalizePathForIdentity
+} from './core/pathPolicy.ts';
 import {
   DEFAULT_PROGRESS_MODAL_MIN_VISIBLE_MS,
   waitForMinimumVisibleDuration
 } from './core/progressTiming.ts';
-import { buildReconcilePlan } from './core/reconcilePlan.ts';
+import {
+  buildReconcilePlan,
+  checkReconcileNotePaths
+} from './core/reconcilePlan.ts';
 import {
   buildSetupPlan,
+  collectTopologyErrors,
   haveSameSetupPlan,
   validateSetupMarkerUniqueness,
   validateSetupRestoration
@@ -66,15 +82,29 @@ import { DriftReportModal } from './DriftReportModal.ts';
 import { MarkerMigrationPlanModal } from './MarkerMigrationPlanModal.ts';
 import { MovedFolderSuggestionModal } from './MovedFolderSuggestionModal.ts';
 import { assignUuidToNote } from './obsidian/assignUuidToNote.ts';
+import {
+  ExternalScanBusyError,
+  ExternalScanCoordinator
+} from './obsidian/ExternalScanCoordinator.ts';
+import { FolderLocations } from './obsidian/FolderLocations.ts';
+import { FolderNavigation } from './obsidian/FolderNavigation.ts';
 import { GroupAdoptionController } from './obsidian/GroupAdoptionController.ts';
 import {
   LEAF_REPORT_VIEW_TYPE,
   LeafReportTab
 } from './obsidian/LeafReportTab.ts';
 import { MarkerRepairController } from './obsidian/MarkerRepairController.ts';
-import { readMarkerRepairNote } from './obsidian/markerRepairVault.ts';
+import {
+  readMarkerRepairNote,
+  readMarkerRepairNotes
+} from './obsidian/markerRepairVault.ts';
+import { NavigationUi } from './obsidian/NavigationUi.ts';
 import { openPluginSettings } from './obsidian/openPluginSettings.ts';
-import { scanVault } from './obsidian/scanVault.ts';
+import {
+  assertLiveBindingPaths,
+  readVaultBindings,
+  scanVault
+} from './obsidian/scanVault.ts';
 import { checkSetupAdoption } from './obsidian/setupAdoption.ts';
 import {
   assertNoteUuidMatches,
@@ -82,12 +112,9 @@ import {
 } from './obsidian/writeUuidToNote.ts';
 import { OpenRecoveryModal } from './OpenRecoveryModal.ts';
 import {
-  buildRecoveryDetails,
-  describeRecoveryReason,
-  RECOVERY_SEARCH_DESCRIPTION,
-  RECOVERY_SEARCH_FOOTER
-} from './openRecoveryPresentation.ts';
-import { DEFAULT_SETTINGS } from './PluginSettings.ts';
+  DEFAULT_SETTINGS,
+  navigationSettings
+} from './PluginSettings.ts';
 import { PluginSettingsTab } from './PluginSettingsTab.ts';
 import { ReconcilePlanModal } from './ReconcilePlanModal.ts';
 import { SetupPlanModal } from './SetupPlanModal.ts';
@@ -99,14 +126,18 @@ import {
   resumeAdoptionJournal
 } from './storage/adoptionExecutor.ts';
 import {
+  assertDirectoryUnchanged,
   assertExpectedMarkerMatches,
+  assertSelectedDirectory,
   ensureExpectedBoundExternalFolder,
   inspectExpectedExternalFolder,
+  navigationDirectoryId,
   openExternalFolderInFileManager,
   resolveExternalRootPath,
   writeExpectedMarkerIfMissingOrMatching,
   writeMarkerToExistingUnmarkedFolder
 } from './storage/boundExternalFolder.ts';
+import { inspectGroupMarker } from './storage/groupAdoptionJournal.ts';
 import {
   buildAdoptionJournalRootPath,
   buildJournalRootPath,
@@ -114,12 +145,17 @@ import {
   buildSetupJournalRootPath
 } from './storage/journalPath.ts';
 import { executeMarkerMigrationPlan } from './storage/markerMigrationExecutor.ts';
+import { findKnownMarkerConflicts } from './storage/markerRepairInspection.ts';
 import {
   assertNoPendingBulkAdoption,
   assertNoPendingGroupAdoption,
   assertNoPendingSetup
 } from './storage/pendingReservations.ts';
-import { executeReconcilePlan } from './storage/reconcileExecutor.ts';
+import {
+  BindingConflictError,
+  checkReconcileLocations,
+  executeReconcilePlan
+} from './storage/reconcileExecutor.ts';
 import { scanExternalRoot } from './storage/scanExternalRoot.ts';
 import {
   executeSetupPlan,
@@ -151,20 +187,47 @@ interface VaultAdapterWithBasePath {
 
 const LOG_PREFIX = '[external-note-folders]';
 
+type BindingWrite = Pick<SetupJournal, 'notePath' | 'stage' | 'targetPath' | 'uuid'>;
+
 export class Plugin extends ObsidianPlugin {
   public settings: PluginSettings = DEFAULT_SETTINGS;
 
   private groupAdoption: GroupAdoptionController | undefined;
   private isMutationInProgress = false;
   private lastTemplatePatterns = '[]';
+  private readonly locations = new FolderLocations(this.app);
   private markerRepair: MarkerRepairController | undefined;
   private mutationActivitySequence = 0;
   private mutationSequence = 0;
+  private readonly navigationUi = new NavigationUi(this.app);
+  private readonly scans = new ExternalScanCoordinator((active) => {
+    this.navigationUi.busy(active);
+  });
+
+  private readonly navigation = new FolderNavigation(this.app, {
+    active: (): string | undefined => this.getActiveMarkdownFile()?.path,
+    locations: this.locations,
+    open: async (folder): Promise<void> => this.openExternalFolder(folder),
+    recover: (plan, actions): void => {
+      this.openRecoveryModal(plan, actions);
+    },
+    repair: async (owner, folder, validate): Promise<void> => this.markerRepairs().preview(owner, folder, [], undefined, validate),
+    scans: this.scans,
+    settings: (): PluginSettings => this.settings,
+    ui: this.navigationUi
+  });
+
   private settingsTab: PluginSettingsTab | undefined;
 
   public override async onload(): Promise<void> {
     await this.loadSettings();
+    this.register(() => {
+      this.navigation.dispose();
+      this.navigationUi.dispose();
+      this.scans.dispose();
+    });
     this.groupAdoption = new GroupAdoptionController(this.app, this.manifest.id, {
+      assertNoKnownConflict: async (...args): Promise<void> => this.assertNoKnownConflict(...args),
       assertNoPending: async (folder): Promise<void> => this.assertSetupAdoptionOverlap(folder, undefined, true),
       changed: (folder, note): void => {
         for (const leaf of this.app.workspace.getLeavesOfType(LEAF_REPORT_VIEW_TYPE)) {
@@ -173,7 +236,9 @@ export class Plugin extends ObsidianPlugin {
           }
         }
       },
+      checkMove: async (row, markers): Promise<void> => this.checkMove(row, markers),
       completed: async (change): Promise<void> => {
+        await this.observeAudit(change.evidence.external);
         await Promise.all(
           this.app.workspace.getLeavesOfType(LEAF_REPORT_VIEW_TYPE).map(async (leaf) => {
             if (leaf.view instanceof LeafReportTab) {
@@ -188,6 +253,12 @@ export class Plugin extends ObsidianPlugin {
         }
         await this.runMutatingCommand('adopt folder group', operation);
       },
+      observed: async (snapshot): Promise<void> => this.observeAudit(snapshot.external),
+      observedMarker: (root, uuid, folder): void => {
+        this.locations.checked(root, uuid, folder, true);
+      },
+      refresh: async (): Promise<void> => this.refreshStatus(),
+      scans: this.scans,
       sequence: (): number => this.mutationSequence,
       settings: (): PluginSettings => this.settings
     });
@@ -207,11 +278,15 @@ export class Plugin extends ObsidianPlugin {
         adopt: (folder, known): void => this.groupAdoption?.open(folder, known),
         createMissingMarker: async (note, folder, known): Promise<void> => this.markerRepairs().preview(note, folder, known),
         externalRoot: (): string => this.settings.externalRootPath,
+        inspectBinding: async (root, folder, notes): Promise<void> => this.navigation.inspectBinding(root, folder, notes),
         mutationState: (): { active: boolean; activity: number; sequence: number } => ({
           active: this.isMutationInProgress,
           activity: this.mutationActivitySequence,
           sequence: this.mutationSequence
         }),
+        observed: (snapshot, root): void => {
+          this.locations.observed(snapshot.external, root);
+        },
         openTemplateSettings: (): void => {
           openPluginSettings(this.app, this.manifest.id);
           this.settingsTab?.focusTemplatePatterns();
@@ -222,6 +297,7 @@ export class Plugin extends ObsidianPlugin {
         repair: async (folder, direction): Promise<void> => this.groupAdoption?.repair(folder, direction),
         resume: async (): Promise<void> => this.reviewPendingFolderOperations(),
         scanPatterns: (): string[] => [...this.settings.externalRootIgnorePatterns],
+        scans: this.scans,
         templatePatterns: (): string[] => [...(this.settings.templateExcludePatterns ?? [])]
       }));
     this.register(() => {
@@ -335,6 +411,61 @@ export class Plugin extends ObsidianPlugin {
     await this.saveData(this.settings);
   }
 
+  private async assertAdoptionWriteSafe(row: AdoptionAdoptRow, root: string, uuid: string, requireMarker: boolean): Promise<void> {
+    await this.assertNoPendingMarkerRepair(row.folderPath);
+    await assertSelectedDirectory(root, row.folderPath, deriveExternalFolderPath(row.notePath, root));
+    await this.assertBindingTargetSafe(root, {
+      notePath: row.notePath,
+      stage: requireMarker ? 'frontmatter-write' : 'marker-write',
+      targetPath: row.folderPath,
+      uuid
+    }, () => this.inspectAdoptionTarget(row, root));
+  }
+
+  private async assertBindingTargetSafe(
+    root: string,
+    binding: BindingWrite,
+    inspect: () => ReturnType<typeof inspectSetupTarget>,
+    checkAllOwners = false
+  ): Promise<void> {
+    const { notePath, targetPath, uuid } = binding;
+    const paths = this.getMarkdownNotePaths();
+    const vaultScan = await readVaultBindings(this.app, checkAllOwners ? paths : overlappingNotePaths(notePath, paths, root));
+    const { identity } = await readMarkerRepairNote(this.app, this.getMarkdownFileByPath(notePath).path);
+    await this.assertNoKnownConflict(root, targetPath, uuid);
+    // Vault and remembered-location reads can outlive the marker they were checking.
+    const inspection = await inspect();
+    this.assertDistinctNotePath(notePath, root);
+    if (
+      inspection.externalRootPath !== root || identity.kind === 'invalid' || (identity.kind === 'valid' && identity.uuid !== uuid)
+      || !isBindingTargetSafe(inspection, binding, vaultScan)
+    ) {
+      throw new Error('Expected folder topology, marker identity, or vault UUID ownership changed before writing.');
+    }
+  }
+
+  private assertDistinctNotePath(notePath: string, root?: string): void {
+    assertBindingNoteAllowed(notePath, this.settings.templateExcludePatterns);
+    const conflict = findNotePathConflict(notePath, this.getMarkdownNotePaths(), root);
+    if (conflict) {
+      throw new Error(conflict.message);
+    }
+  }
+
+  private async assertNoKnownConflict(root: string, target: string, uuid = '', selectedFolder?: string): Promise<void> {
+    if (await resolveExternalRootPath(this.settings.externalRootPath) !== root) {
+      throw new BindingConflictError('The configured external root changed.');
+    }
+    let known = this.locations.knownForWrite(root, uuid, target);
+    if (selectedFolder && known.includes(selectedFolder) && await inspectGroupMarker(root, selectedFolder, uuid)) {
+      known = known.filter((folder) => folder !== selectedFolder);
+    }
+    const errors = await this.knownMarkerErrors(root, target, uuid, known);
+    if (errors.length) {
+      throw new BindingConflictError(errors.join(' '));
+    }
+  }
+
   private async assertNoPendingMarkerRepair(folder: string): Promise<void> {
     assertNoPendingSetup(folder, await this.markerRepairs().pending(), 'Review pending marker repair');
   }
@@ -346,25 +477,28 @@ export class Plugin extends ObsidianPlugin {
   }
 
   private async assertSetupJournalTargetSafe(journal: SetupJournal): Promise<void> {
-    assertBindingNoteAllowed(journal.notePath, this.settings.templateExcludePatterns);
+    this.assertDistinctNotePath(journal.notePath, journal.externalRootPath);
     if (journal.inspectionPolicy) {
       const checked = await this.checkScopedSetup(journal.notePath, journal);
       if (!checked.inspectionPolicy || !sameAdoptionScope(journal.inspectionPolicy, checked.inspectionPolicy)) {
         throw new Error('Excluded locations changed. Review pending operation to confirm updated checks.');
       }
       if (journal.stage === 'frontmatter-write' || journal.stage === 'complete') {
-        await assertExpectedMarkerMatches({ externalRootPath: journal.externalRootPath, notePath: journal.notePath, uuid: journal.uuid });
+        await assertExpectedMarkerMatches({
+          externalRootPath: journal.externalRootPath,
+          notePath: journal.notePath,
+          rejectNonFileMarkers: true,
+          uuid: journal.uuid
+        });
       }
       return;
     }
-    const inspection = await inspectSetupTarget({
-      externalRootPath: journal.externalRootPath,
-      ignorePatterns: this.settings.externalRootIgnorePatterns,
-      notePath: journal.notePath
-    });
-    if (!isSetupResumeTargetSafe(inspection, journal, scanVault(this.app, this.settings.templateExcludePatterns))) {
-      throw new Error('Expected folder topology, marker identity, or vault UUID ownership changed before setup could continue.');
-    }
+    await this.assertBindingTargetSafe(journal.externalRootPath, journal, () =>
+      this.inspectTarget({
+        externalRootPath: journal.externalRootPath,
+        ignorePatterns: this.settings.externalRootIgnorePatterns,
+        notePath: journal.notePath
+      }), journal.action === 'confirm-marker-restore');
   }
 
   private buildAdoptionExecutionOperations(externalRootPath: string): AdoptionExecutionOperations {
@@ -373,42 +507,84 @@ export class Plugin extends ObsidianPlugin {
         await assertExpectedMarkerMatches({
           externalRootPath,
           notePath: row.notePath,
+          observed: (folder, ids) => {
+            this.locations.observedMarkers(externalRootPath, ids.map((id) => ({ folderPath: folder, uuid: id })));
+          },
+          rejectNonFileMarkers: true,
+          selectedFolder: row.folderPath,
           uuid
         });
+        await assertDirectoryUnchanged(row.folderPath, row.directoryId);
+        this.locations.checked(externalRootPath, uuid, row.folderPath, true);
       },
       assertNoteUuidMatches: async (row, uuid): Promise<void> => {
         await assertNoteUuidMatches(this.app, this.getMarkdownFileByPath(row.notePath), uuid);
       },
       writeMarker: async (row, uuid): Promise<void> => {
-        await this.assertNoPendingMarkerRepair(row.folderPath);
-        assertBindingNoteAllowed(row.notePath, this.settings.templateExcludePatterns);
+        await this.assertAdoptionWriteSafe(row, externalRootPath, uuid, false);
         await writeExpectedMarkerIfMissingOrMatching({
           externalRootPath,
           notePath: row.notePath,
+          rejectNonFileMarkers: true,
+          ...(row.directoryId ? { selectedDirectoryId: row.directoryId } : {}),
+          selectedFolder: row.folderPath,
           uuid
         });
       },
       writeNoteUuid: async (row, uuid): Promise<void> => {
-        await this.assertNoPendingMarkerRepair(row.folderPath);
+        await this.assertAdoptionWriteSafe(row, externalRootPath, uuid, true);
         await writeUuidToNoteIfMissing(this.app, this.getMarkdownFileByPath(row.notePath), uuid);
       }
     };
   }
 
-  private async buildExactPathAdoptionAnalysis(): Promise<ExactPathAdoptionAnalysis> {
-    const { externalScan, vaultScan } = await this.collectScanContext();
+  private async buildExactPathAdoptionAnalysis(control?: ExternalScanControl): Promise<ExactPathAdoptionAnalysis> {
+    const { externalScan, vaultScan } = await this.collectScanContext('Checking exact-path adoption', control, 'adoption');
     const notePaths = this.getMarkdownNotePaths();
     const exactCandidateIdentities = buildExactPathCandidateIdentities({
       externalScan,
       notePaths,
       vaultScan
     });
-    const plan = buildExactPathAdoptionPlan({
-      externalScan,
-      mutationSequence: this.mutationSequence,
-      notePaths,
-      vaultScan
-    });
+    const input = { externalScan, mutationSequence: this.mutationSequence, notePaths, vaultScan };
+    const plan = buildExactPathAdoptionPlan(input);
+    const directories = new Map<string, string>();
+    const knownConflicts = new Map<string, AdoptionConflict>();
+    const root = externalScan.rootPath;
+    const known = this.locations.indexedForWrites(root);
+    for (const row of getAdoptionRows(plan)) {
+      control?.signal.throwIfAborted();
+      const { folderPath } = row;
+      try {
+        const directoryId = await navigationDirectoryId(folderPath);
+        const inspection = await this.inspectAdoptionTarget({ ...row, directoryId }, root, control?.signal);
+        if (inspection.targetMarkerUuids.length) {
+          throw new Error(`The adoption target already contains a marker: ${folderPath}`);
+        }
+        directories.set(folderPath, directoryId);
+      } catch (error: unknown) {
+        control?.signal.throwIfAborted();
+        knownConflicts.set(folderPath, { message: String(error), reason: 'unsafe-target' });
+        continue;
+      }
+      try {
+        const errors = await this.knownMarkerErrors(root, folderPath, '', known('', folderPath), control?.signal);
+        if (errors.length) {
+          knownConflicts.set(folderPath, { message: errors.join(' '), reason: 'known-marker-conflict' });
+        }
+      } catch (error: unknown) {
+        control?.signal.throwIfAborted();
+        knownConflicts.set(folderPath, { message: `Could not verify a known marker location: ${String(error)}`, reason: 'known-marker-conflict' });
+      }
+    }
+    const checkedPlan = knownConflicts.size ? buildExactPathAdoptionPlan({ ...input, knownConflicts }) : plan;
+    for (const row of getAdoptionRows(checkedPlan)) {
+      const directoryId = directories.get(row.folderPath);
+      if (!directoryId) {
+        throw new Error('The adoption selection changed. Preview again.');
+      }
+      row.directoryId = directoryId;
+    }
     const suggestionReport = buildMovedFolderSuggestionReport({
       exactCandidateIdentities,
       externalScan,
@@ -419,18 +595,19 @@ export class Plugin extends ObsidianPlugin {
       movedSuggestionCount: suggestionReport.classificationOmitted
         ? null
         : suggestionReport.summary.uniqueSuggestions,
-      plan
+      plan: checkedPlan
     };
   }
 
   private buildSetupExecutionOperations(): SetupExecutionOperations {
     return {
       assertComplete: async (journal): Promise<void> => {
-        await this.assertSetupJournalTargetSafe(journal);
         await assertNoteUuidMatches(this.app, this.getMarkdownFileByPath(journal.notePath), journal.uuid);
+        await this.assertSetupJournalTargetSafe(journal);
+        this.locations.checked(journal.externalRootPath, journal.uuid, journal.targetPath, true);
       },
       createFolder: async (journal, resume): Promise<void> => {
-        assertBindingNoteAllowed(journal.notePath, this.settings.templateExcludePatterns);
+        await this.assertSetupJournalTargetSafe(journal);
         await createSetupTargetExclusively(journal.externalRootPath, journal.targetPath, resume);
       },
       writeMarker: async (journal): Promise<void> => {
@@ -443,6 +620,7 @@ export class Plugin extends ObsidianPlugin {
         await writeExpectedMarkerIfMissingOrMatching({
           externalRootPath: journal.externalRootPath,
           notePath: journal.notePath,
+          ...(journal.directoryId ? { selectedDirectoryId: journal.directoryId } : {}),
           uuid: journal.uuid
         });
       },
@@ -453,7 +631,7 @@ export class Plugin extends ObsidianPlugin {
     };
   }
 
-  private async buildSetupPlanForFile(activeFile: TFile, previous?: SetupPlan): Promise<SetupPlan> {
+  private async buildSetupPlanForFile(activeFile: TFile, previous?: SetupPlan, control?: ExternalScanControl): Promise<SetupPlan> {
     assertBindingNoteAllowed(activeFile.path, this.settings.templateExcludePatterns);
     const { identity } = await readMarkerRepairNote(this.app, activeFile.path);
     if (identity.kind !== 'missing') {
@@ -467,16 +645,26 @@ export class Plugin extends ObsidianPlugin {
       });
     }
 
-    const shallow = await inspectSetupTarget({
+    const shallow = await this.inspectTarget({
       externalRootPath: this.settings.externalRootPath,
       ignorePatterns: this.settings.externalRootIgnorePatterns,
       notePath: activeFile.path,
       shallow: true
     });
+    if (findNotePathConflict(activeFile.path, this.getMarkdownNotePaths(), shallow.externalRootPath)) {
+      return buildSetupPlan({
+        identity,
+        inspection: shallow,
+        mutationSequence: this.mutationSequence,
+        notePath: activeFile.path,
+        notePaths: this.getMarkdownNotePaths(),
+        vaultScan: scanVault(this.app, this.settings.templateExcludePatterns)
+      });
+    }
     if (shallow.targetKind === 'directory' && !shallow.targetMarkerUuids.length && !shallow.errors.length && !shallow.targetIgnored) {
       try {
         await this.assertSetupAdoptionOverlap(shallow.targetPath);
-        return await this.checkScopedSetup(activeFile.path, previous);
+        return await this.checkScopedSetup(activeFile.path, previous?.inspectionPolicy ? previous : undefined);
       } catch (error: unknown) {
         const blocked = buildSetupPlan({
           identity,
@@ -490,60 +678,93 @@ export class Plugin extends ObsidianPlugin {
       }
     }
     // Missing-folder creation and imported identities keep their original non-Git checks.
-    const inspection = await inspectSetupTarget({
+    const inspection = await this.inspectTarget({
       externalRootPath: this.settings.externalRootPath,
       ignorePatterns: this.settings.externalRootIgnorePatterns,
       notePath: activeFile.path
     });
+    const notePaths = this.getMarkdownNotePaths();
+    const overlaps = overlappingNotePaths(activeFile.path, notePaths, inspection.externalRootPath);
+    const vaultScan = await readVaultBindings(this.app, overlaps, control?.signal);
+    const marker = inspection.targetMarkerUuids[0];
+    inspection.errors.push(...await this.knownMarkerErrors(inspection.externalRootPath, inspection.targetPath, marker));
     let plan = buildSetupPlan({
       identity,
       inspection,
       mutationSequence: this.mutationSequence,
       notePath: activeFile.path,
-      notePaths: this.getMarkdownNotePaths(),
-      vaultScan: scanVault(this.app, this.settings.templateExcludePatterns)
+      notePaths,
+      vaultScan
     });
-    if (plan.action === 'confirm-marker-restore') {
+    // A newly appeared marker already invalidates a confirmed creation or adoption.
+    if (plan.action === 'confirm-marker-restore' && (!previous || previous.action === plan.action)) {
       const externalScan = await this.withProgressModal(
         'Imported marker restoration scan started',
         'Scanning the complete external root to prove the imported UUID is unique.',
-        () =>
-          scanExternalRoot(inspection.externalRootPath, {
-            ignorePatterns: this.settings.externalRootIgnorePatterns
-          })
+        () => this.scanRoot(inspection.externalRootPath, 'Checking imported marker', control)
       );
-      plan = validateSetupRestoration(plan, externalScan, scanVault(this.app, this.settings.templateExcludePatterns));
+      plan = validateSetupRestoration(plan, externalScan, await readVaultBindings(this.app, this.getMarkdownNotePaths(), control?.signal));
     }
     return plan;
+  }
+
+  private async checkMove(row: ReconcileMoveRow, markers: readonly string[]): Promise<void> {
+    const root = await resolveExternalRootPath(this.settings.externalRootPath);
+    const paths = this.getMarkdownNotePaths();
+    // A duplicate can appear anywhere in the vault, including an unrelated branch.
+    const bindings = await readVaultBindings(this.app, paths);
+    const current = this.getMarkdownNotePaths();
+    if (JSON.stringify(paths) !== JSON.stringify(current)) {
+      throw new BindingConflictError('Vault paths changed during the ownership check. Run reconcile again.');
+    }
+    const [checked] = checkReconcileNotePaths([row], current, root, bindings);
+    if (checked?.kind === 'conflict') {
+      throw new BindingConflictError(checked.message);
+    }
+    const other = markers.find((uuid) => uuid !== row.uuid && bindings.bindings.has(uuid));
+    if (other) {
+      throw new BindingConflictError(`Moving this folder would also move the binding for UUID ${other}.`);
+    }
+    await this.assertNoKnownConflict(root, row.sourcePath, row.uuid);
+    await this.assertNoKnownConflict(root, row.targetPath);
   }
 
   private async checkScopedSetup(notePath: string, previous?: SetupJournal | SetupPlan): Promise<SetupPlan> {
     if (previous?.inspectionPolicy && normalizePathForIdentity(previous.inspectionPolicy.vaultRoot) !== normalizePathForIdentity(this.getVaultRootPath())) {
       throw new Error('Vault root changed before adoption.');
     }
-    if (previous && normalizePathForIdentity(previous.externalRootPath) !== normalizePathForIdentity(this.settings.externalRootPath)) {
+    const root = await resolveExternalRootPath(this.settings.externalRootPath);
+    if (previous && previous.externalRootPath !== root) {
       throw new Error('External root changed before adoption.');
     }
-    return checkSetupAdoption(this.app, {
-      externalRoot: this.settings.externalRootPath,
+    const target = deriveExternalFolderPath(notePath, root);
+    const directoryId = previous?.directoryId ?? await navigationDirectoryId(target);
+    await this.assertNoKnownConflict(root, target, previous?.uuid ?? undefined);
+    const plan = await checkSetupAdoption(this.app, {
+      externalRoot: root,
       ignorePatterns: this.settings.externalRootIgnorePatterns,
       knownMarkerPaths: previous?.inspectionPolicy?.knownMarkerPaths ?? this.app.workspace.getLeavesOfType(LEAF_REPORT_VIEW_TYPE)
         .flatMap((leaf) => leaf.view instanceof LeafReportTab ? leaf.view.knownMarkerPaths() : []),
       mutationSequence: this.mutationSequence,
       notePath,
+      observed: (snapshot) => {
+        this.locations.observed(snapshot.external);
+      },
       ...(previous?.adoptionSourceContent === undefined ? {} : { sourceContent: previous.adoptionSourceContent }),
       ...(previous?.uuid ? { uuid: previous.uuid } : {}),
       resume: !!previous && 'stage' in previous,
       templatePatterns: this.settings.templateExcludePatterns ?? [],
       vaultRoot: this.getVaultRootPath()
     });
+    await assertDirectoryUnchanged(target, directoryId);
+    return { ...plan, directoryId };
   }
 
-  private async collectScanContext(): Promise<ScanContext> {
-    const vaultScan = scanVault(this.app, this.settings.templateExcludePatterns);
-    const externalScan = await scanExternalRoot(this.settings.externalRootPath, {
-      ignorePatterns: this.settings.externalRootIgnorePatterns
-    });
+  private async collectScanContext(label: string, control?: ExternalScanControl, fresh?: 'adoption' | 'strict'): Promise<ScanContext> {
+    const externalScan = await this.scanRoot(this.settings.externalRootPath, label, control);
+    const vaultScan = fresh
+      ? await readVaultBindings(this.app, this.getMarkdownNotePaths(), control?.signal, fresh)
+      : scanVault(this.app, this.settings.templateExcludePatterns);
     const verifyReport = buildVerifyReport(vaultScan, externalScan);
     this.logScanWarnings(verifyReport.warnings);
 
@@ -643,6 +864,43 @@ export class Plugin extends ObsidianPlugin {
     return this.app.vault.getName();
   }
 
+  private async inspectAdoptionTarget(row: AdoptionAdoptRow, root: string, signal?: AbortSignal): ReturnType<typeof inspectSetupTarget> {
+    const inspection = await this.inspectTarget({
+      externalRootPath: root,
+      ignorePatterns: this.settings.externalRootIgnorePatterns,
+      notePath: row.notePath,
+      ...(signal ? { signal } : {})
+    });
+    const errors = collectTopologyErrors(inspection);
+    if (errors.length) {
+      throw new Error(`Unsafe folder topology: ${errors.join(' ')}`);
+    }
+    if (inspection.targetKind !== 'directory') {
+      throw new Error(`The folder selected for adoption is no longer available: ${row.folderPath}`);
+    }
+    await assertSelectedDirectory(root, row.folderPath, inspection.targetPath);
+    await assertDirectoryUnchanged(row.folderPath, row.directoryId);
+    return inspection;
+  }
+
+  private async inspectTarget(input: Parameters<typeof inspectSetupTarget>[0]): ReturnType<typeof inspectSetupTarget> {
+    const inspection = await inspectSetupTarget(input);
+    input.signal?.throwIfAborted();
+    this.locations.observedMarkers(inspection.externalRootPath, inspection.observedMarkers ?? []);
+    return inspection;
+  }
+
+  private async knownMarkerErrors(
+    root: string,
+    target: string,
+    uuid = '',
+    known = this.locations.knownForWrite(root, uuid, target),
+    signal?: AbortSignal
+  ): Promise<string[]> {
+    const conflicts = await findKnownMarkerConflicts(root, target, uuid, known, signal, this.locations.observedMarkers.bind(this.locations));
+    return conflicts.map((folder) => `A known marker conflicts with this binding: ${folder}`);
+  }
+
   private async loadSettings(): Promise<void> {
     const loadedData = (await this.loadData()) as null | Partial<PluginSettings>;
     const externalRootIgnorePatterns = Array.isArray(loadedData?.externalRootIgnorePatterns)
@@ -651,6 +909,7 @@ export class Plugin extends ObsidianPlugin {
       : DEFAULT_SETTINGS.externalRootIgnorePatterns;
     this.settings = {
       ...DEFAULT_SETTINGS,
+      ...navigationSettings(loadedData),
       dryRunByDefault: loadedData?.dryRunByDefault ?? DEFAULT_SETTINGS.dryRunByDefault,
       externalRootIgnorePatterns,
       externalRootPath: loadedData?.externalRootPath ?? DEFAULT_SETTINGS.externalRootPath,
@@ -708,29 +967,30 @@ export class Plugin extends ObsidianPlugin {
         }
       },
       journalRoot: () => this.getSetupJournalRootPath(),
-      knownFolders: (uuid) =>
-        this.app.workspace.getLeavesOfType(LEAF_REPORT_VIEW_TYPE).flatMap((leaf) =>
-          leaf.view instanceof LeafReportTab ? leaf.view.knownMarkerFolders(uuid) : []
-        ),
+      markerObservations: (uuid, root, target) => this.locations.observationsForWrite(root, uuid, target),
       mutate: async (operation) => {
         if (this.isMutationInProgress) {
           throw new Error('Another mutation is running. Try again when it finishes.');
         }
         await this.runMutatingCommand('create missing marker', operation);
       },
-      openFolder: async (folder) => this.openExternalFolder(folder),
-      refresh: async () => {
-        for (const leaf of this.app.workspace.getLeavesOfType(LEAF_REPORT_VIEW_TYPE)) {
-          if (leaf.view instanceof LeafReportTab) {
-            await leaf.view.refreshAfterRepair();
-          }
-        }
+      observedMarkers: (root, markers) => {
+        this.locations.observedMarkers(root, markers);
       },
+      openFolder: async (folder) => this.openExternalFolder(folder),
+      refresh: async () => this.refreshStatus(),
       sequence: () => this.mutationSequence,
       settings: () => this.settings
     };
     this.markerRepair = new MarkerRepairController(this.app, host);
     return this.markerRepair;
+  }
+
+  private async observeAudit(scan: ScanContext['externalScan']): Promise<void> {
+    // Status reports use display paths. Open and writes key evidence by the resolved device root.
+    if (scan.bindings.size) {
+      this.locations.observed(scan, await resolveExternalRootPath(scan.rootPath));
+    }
   }
 
   private async openBoundExternalFolder(
@@ -780,16 +1040,50 @@ export class Plugin extends ObsidianPlugin {
     await this.app.workspace.revealLeaf(leaf);
   }
 
-  private openRecoveryModal(plan: OpenExternalFolderRecoveryPlan, openedFolderPath: null | string): void {
+  private openRecoveryModal(plan: OpenExternalFolderRecoveryPlan, actions: RecoveryActions): void {
+    const validate = async (): Promise<void> => {
+      await actions.validate();
+      this.assertDistinctNotePath(plan.notePath, plan.externalRootPath);
+    };
+    const checkWrite = async (targetPath: string, kind: 'directory' | 'missing'): Promise<void> => {
+      await this.assertNoPendingMarkerRepair(targetPath);
+      await validate();
+      const notes = await readMarkerRepairNotes(this.app, this.settings.templateExcludePatterns ?? []);
+      const errors = markerOwnershipErrors({ ...plan, targetPath }, notes);
+      if (errors.length) {
+        throw new Error(errors.join(' '));
+      }
+      const inspection = await this.inspectTarget({
+        externalRootPath: plan.externalRootPath,
+        ignorePatterns: this.settings.externalRootIgnorePatterns,
+        targetPath
+      });
+      errors.push(...collectTopologyErrors(inspection));
+      errors.push(...await this.knownMarkerErrors(inspection.externalRootPath, targetPath, plan.uuid));
+      if (inspection.targetKind !== kind || inspection.targetMarkerUuids.length) {
+        errors.push('The selected folder changed. Run Open again.');
+      }
+      if (errors.length) {
+        throw new Error(errors.join(' '));
+      }
+      await validate();
+    };
     new OpenRecoveryModal(this.app, {
+      ambiguous: actions.ambiguous,
+      inherited: actions.inherited,
       onAdoptCandidate: async (row: OpenRecoveryCandidateRow): Promise<void> => {
         await this.runMutatingCommand('adopt an exact-name candidate external folder', async () => {
-          await this.assertNoPendingMarkerRepair(row.folderPath);
+          if (!row.directoryId) {
+            throw new Error('The selected directory was not verified. Run Open again.');
+          }
+          await checkWrite(row.folderPath, 'directory');
           const result = await writeMarkerToExistingUnmarkedFolder({
             externalRootPath: plan.externalRootPath,
             folderPath: row.folderPath,
+            selectedDirectoryId: row.directoryId,
             uuid: plan.uuid
           });
+          this.locations.checked(plan.externalRootPath, plan.uuid, result.folderPath, true);
           await this.openExternalFolder(result.folderPath);
           new Notice(`Adopted and opened external folder for ${plan.notePath}.`);
           this.logInfo('adopted recovery candidate external folder', {
@@ -800,12 +1094,12 @@ export class Plugin extends ObsidianPlugin {
         });
       },
       onAdoptExpected: async (): Promise<void> => {
-        await this.markerRepairs().preview(plan.notePath, plan.expectedFolderPath, plan.activeMatches.map((match) => match.folderPath));
+        await validate();
+        await this.markerRepairs().preview(plan.notePath, plan.expectedFolderPath, plan.activeMatches.map((match) => match.folderPath), undefined, validate);
       },
       onCreateExpected: async (): Promise<void> => {
         await this.runMutatingCommand('create the expected external folder', async () => {
-          await this.assertNoPendingMarkerRepair(plan.expectedFolderPath);
-          assertBindingNoteAllowed(plan.notePath, this.settings.templateExcludePatterns);
+          await checkWrite(plan.expectedFolderPath, 'missing');
           const folderResult = await ensureExpectedBoundExternalFolder({
             createIfMissing: true,
             externalRootPath: plan.externalRootPath,
@@ -816,22 +1110,25 @@ export class Plugin extends ObsidianPlugin {
             throw new Error('Expected external folder was not created.');
           }
 
+          this.locations.checked(plan.externalRootPath, plan.uuid, folderResult.folderPath, true);
           await this.openBoundExternalFolder(folderResult, plan.notePath, plan.uuid);
         });
       },
-      onOpenFolder: async (folderPath: string): Promise<void> => {
-        await this.openExternalFolder(folderPath);
-        new Notice(`Opened external folder for ${plan.notePath}.`);
-        this.logInfo('opened recovery external folder', {
-          folderPath,
-          notePath: plan.notePath,
-          uuid: plan.uuid
-        });
-      },
-      openedFolderPath,
+      onOpenFolder: actions.inspect,
+      openedFolderPath: null,
       plan,
       reportContext: this.getReportContext(plan.externalRootPath)
     }).open();
+  }
+
+  private async refreshStatus(): Promise<void> {
+    await Promise.all(
+      this.app.workspace.getLeavesOfType(LEAF_REPORT_VIEW_TYPE).map(async (leaf) => {
+        if (leaf.view instanceof LeafReportTab) {
+          await leaf.view.refreshAfterRepair();
+        }
+      })
+    );
   }
 
   private async reviewPendingFolderOperations(): Promise<void> {
@@ -923,7 +1220,7 @@ export class Plugin extends ObsidianPlugin {
   }
 
   private async runAdoptionExecuteCommand(plan: AdoptionPlan): Promise<void> {
-    await this.runMutatingCommand('execute external folder adoption', async () => {
+    await this.runMutationWithScan('execute external folder adoption', 'Checking exact-path adoption', async (control) => {
       if (plan.hasGlobalErrors) {
         new Notice('Cannot execute adoption while global blockers exist. Review the dry-run plan for details.');
         this.logWarn('adoption execution blocked by global errors', { plan });
@@ -942,7 +1239,7 @@ export class Plugin extends ObsidianPlugin {
       const currentAnalysis = await this.withProgressModal(
         'External folder adoption preflight started',
         'Rescanning the vault and external root before writing marker files or note frontmatter.',
-        () => this.buildExactPathAdoptionAnalysis()
+        () => this.buildExactPathAdoptionAnalysis(control)
       );
       const currentPlan = currentAnalysis.plan;
       if (currentPlan.hasGlobalErrors || !haveSameAdoptionRows(plan, currentPlan)) {
@@ -996,11 +1293,20 @@ export class Plugin extends ObsidianPlugin {
       const result = await this.withProgressModal(
         'External folder adoption resume started',
         'Resuming marker and frontmatter writes from the incomplete adoption journal.',
-        () =>
-          resumeAdoptionJournal({
+        async () => {
+          // A UUID persisted by an interrupted run may have acquired an unrelated owner during sync.
+          const fresh = await readVaultBindings(this.app, this.getMarkdownNotePaths());
+          for (const entry of journal.entries) {
+            const owner = fresh.bindings.get(entry.uuid);
+            if (fresh.duplicatePaths.has(entry.uuid) || (owner && owner !== entry.notePath)) {
+              throw new Error(`Cannot resume adoption. Another vault note owns the identifier for ${entry.notePath}.`);
+            }
+          }
+          return resumeAdoptionJournal({
             journalPath,
             operations: this.buildAdoptionExecutionOperations(journal.externalRootPath)
-          })
+          });
+        }
       );
       if (result.succeeded) {
         new Notice(`External folder adoption resume complete. Journal: ${result.journalPath}`);
@@ -1034,13 +1340,23 @@ export class Plugin extends ObsidianPlugin {
       return;
     }
 
+    if (this.showNoteConflict(activeFile.path)) {
+      return;
+    }
     await this.runMutatingCommand('assign an external folder UUID', async () => {
       try {
+        const root = this.settings.externalRootPath;
+        const source = activeFile.path;
+        await assertLiveBindingPaths(this.app, () => this.getMarkdownNotePaths(), [source], root);
+        if (activeFile.path !== source || root !== this.settings.externalRootPath) {
+          throw new Error('The note or root changed. Run Assign again.');
+        }
         const vaultScan = scanVault(this.app, this.settings.templateExcludePatterns);
         const existingUuids = new Set([
           ...vaultScan.bindings.keys(),
           ...vaultScan.duplicatePaths.keys()
         ]);
+        this.assertDistinctNotePath(activeFile.path, root);
         const outcome = await assignUuidToNote(this.app, activeFile, { existingUuids });
         if (outcome.kind === 'assigned') {
           new Notice(`Assigned external folder identifier to ${activeFile.path}.`);
@@ -1048,20 +1364,22 @@ export class Plugin extends ObsidianPlugin {
             notePath: activeFile.path,
             uuid: outcome.uuid
           });
-          return;
+          return true;
         }
 
         new Notice(`Note already has an external folder identifier: ${outcome.uuid}`);
+        return false;
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : 'Failed to assign UUID.';
         new Notice(message);
         this.logError('assign UUID failed', error, { notePath: activeFile.path });
+        return false;
       }
     });
   }
 
   private async runMarkerMigrationExecuteCommand(plan: ReturnType<typeof buildMarkerMigrationPlan>): Promise<void> {
-    await this.runMutatingCommand('execute legacy marker migration', async () => {
+    await this.runMutationWithScan('execute legacy marker migration', 'Checking marker migration', async (control) => {
       if (plan.hasGlobalErrors) {
         new Notice('Cannot execute marker migration while blockers exist. Review the dry-run plan for details.');
         this.logWarn('marker migration execution blocked by global errors', { plan });
@@ -1081,9 +1399,7 @@ export class Plugin extends ObsidianPlugin {
         'Legacy marker migration preflight started',
         'Rescanning the external root before renaming legacy marker files.',
         async () => {
-          const currentExternalScan = await scanExternalRoot(plan.externalRootPath, {
-            ignorePatterns: this.settings.externalRootIgnorePatterns
-          });
+          const currentExternalScan = await this.scanRoot(plan.externalRootPath, 'Checking marker migration', control);
           return buildMarkerMigrationPlan({
             externalScan: currentExternalScan,
             mutationSequence: this.mutationSequence
@@ -1147,9 +1463,7 @@ export class Plugin extends ObsidianPlugin {
       'Legacy marker migration started',
       'Scanning the external root to build the legacy marker migration dry-run plan.',
       async () => {
-        const externalScan = await scanExternalRoot(this.settings.externalRootPath, {
-          ignorePatterns: this.settings.externalRootIgnorePatterns
-        });
+        const externalScan = await this.scanRoot(this.settings.externalRootPath, 'Checking marker migration');
         return buildMarkerMigrationPlan({
           externalScan,
           mutationSequence: this.mutationSequence
@@ -1188,6 +1502,11 @@ export class Plugin extends ObsidianPlugin {
     let shouldAdvanceMutationSequence = true;
     try {
       shouldAdvanceMutationSequence = await operation() !== false;
+    } catch (error: unknown) {
+      if (error instanceof ExternalScanBusyError) {
+        shouldAdvanceMutationSequence = false;
+      }
+      throw error;
     } finally {
       this.isMutationInProgress = false;
       if (shouldAdvanceMutationSequence) {
@@ -1196,123 +1515,36 @@ export class Plugin extends ObsidianPlugin {
     }
   }
 
-  private async runOpenExternalFolderCommand(): Promise<void> {
-    const activeFile = this.getActiveMarkdownFile();
+  // Reserve before reporting mutation activity, even while the progress dialog opens.
+  private async runMutationWithScan(
+    action: string,
+    label: string | undefined,
+    operation: (control?: ExternalScanControl) => Promise<unknown>
+  ): Promise<void> {
+    if (label) {
+      await this.scans.run(label, async (control) => this.runMutatingCommand(action, async () => operation(control)));
+    } else {
+      await this.runMutatingCommand(action, operation);
+    }
+  }
+
+  private async runOpenExternalFolderCommand(activeFile = this.getActiveMarkdownFile()): Promise<void> {
     if (!activeFile) {
       new Notice('Open a markdown note to open its external folder.');
       return;
     }
 
-    assertBindingNoteAllowed(activeFile.path, this.settings.templateExcludePatterns);
-    const { identity: exnfValue } = await readMarkerRepairNote(this.app, activeFile.path);
-    if (exnfValue.kind === 'missing') {
-      new Notice('This note does not have an external folder identifier. Run Set up external folder.');
-      this.logInfo('open external folder skipped for note without identifier', {
-        notePath: activeFile.path
-      });
-      return;
-    }
-
-    if (exnfValue.kind === 'invalid') {
-      const initialAction = chooseInitialOpenExternalFolderAction({
-        expectedState: null,
-        identity: exnfValue
-      });
-      if (initialAction.kind !== 'block-invalid-identity') {
-        throw new Error('Unexpected open external folder action for invalid identity.');
-      }
-
-      new Notice(initialAction.message);
-      this.logWarn('open external folder blocked by invalid identifier', {
-        notePath: activeFile.path,
-        reason: exnfValue.reason
-      });
-      return;
-    }
-
     try {
-      const externalRootPath = await resolveExternalRootPath(this.settings.externalRootPath);
-      const expectedState = await inspectExpectedExternalFolder({
-        externalRootPath,
-        notePath: activeFile.path,
-        uuid: exnfValue.uuid
-      });
-      const initialAction = chooseInitialOpenExternalFolderAction({
-        expectedState,
-        identity: exnfValue
-      });
-
-      if (initialAction.kind === 'open-expected') {
-        await this.openBoundExternalFolder(
-          {
-            created: false,
-            folderPath: initialAction.folderPath,
-            kind: 'bound'
-          },
-          activeFile.path,
-          initialAction.uuid
-        );
-        if (initialAction.additionalMarkerUuids.length > 0) {
-          new Notice(
-            `Opened the matching external folder, but it also contains marker UUID(s): ${
-              initialAction.additionalMarkerUuids.join(', ')
-            }. Run Report external folder drift.`
-          );
-        }
-        return;
-      }
-
-      if (initialAction.kind === 'notice-missing-identity') {
-        new Notice('This note does not have an external folder identifier. Run Assign external folder identifier first.');
-        return;
-      }
-
-      if (initialAction.kind === 'run-recovery') {
-        const plan = await this.withProgressModal(
-          'Searching for the external folder',
-          `${describeRecoveryReason(initialAction.expectedState)} ${RECOVERY_SEARCH_DESCRIPTION}`,
-          async () => {
-            const vaultScan = scanVault(this.app, this.settings.templateExcludePatterns);
-            const externalScan = await scanExternalRoot(externalRootPath, {
-              ignorePatterns: this.settings.externalRootIgnorePatterns
-            });
-            return buildOpenExternalFolderRecoveryPlan({
-              expectedState: initialAction.expectedState,
-              externalScan,
-              notePath: activeFile.path,
-              uuid: initialAction.uuid,
-              vaultScan
-            });
-          },
-          {
-            details: buildRecoveryDetails({
-              expectedState: initialAction.expectedState,
-              externalRootPath,
-              notePath: activeFile.path,
-              uuid: initialAction.uuid
-            }, 'Searching in'),
-            footerText: RECOVERY_SEARCH_FOOTER
-          }
-        );
-
-        let openedFolderPath: null | string = null;
-        if (plan.autoOpenFolderPath) {
-          await this.openExternalFolder(plan.autoOpenFolderPath);
-          openedFolderPath = plan.autoOpenFolderPath;
-          new Notice(`Opened recovered external folder for ${activeFile.path}. Review the opened recovery details.`);
-          this.logWarn('opened external folder from recovery scan', { plan });
-        } else {
-          new Notice(`External folder recovery scan complete: ${plan.summaryText}.`);
-          this.logInfo('external folder recovery scan complete', { plan });
-        }
-        this.openRecoveryModal(plan, openedFolderPath);
-        return;
-      }
-
-      throw new Error('Unexpected open external folder action after expected-folder inspection.');
+      await this.navigation.open(activeFile.path);
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to open external folder.';
-      new Notice(message);
+      if (error instanceof ExternalScanBusyError) {
+        return;
+      }
+      if (error instanceof Error && error.name === 'AbortError') {
+        this.navigationUi.notify('External folder search cancelled.');
+        return;
+      }
+      this.navigationUi.notify(error instanceof Error ? error.message : 'Failed to open external folder.');
       this.logError('open external folder failed', error, { notePath: activeFile.path });
     }
   }
@@ -1327,12 +1559,18 @@ export class Plugin extends ObsidianPlugin {
       'Reconcile dry-run started',
       'Scanning the vault and external root to build the reconcile dry-run plan.',
       async () => {
-        const { externalScan, vaultScan } = await this.collectScanContext();
-        return buildReconcilePlan({
-          externalScan,
-          mutationSequence: this.mutationSequence,
-          vaultScan
-        });
+        const { externalScan, vaultScan } = await this.collectScanContext('Checking reconciliation', undefined, 'strict');
+        return checkReconcileLocations(
+          buildReconcilePlan({
+            externalScan,
+            mutationSequence: this.mutationSequence,
+            notePaths: this.getMarkdownNotePaths(),
+            vaultScan
+          }),
+          this.locations,
+          this.settings.externalRootIgnorePatterns,
+          vaultScan.bindings.keys()
+        );
       }
     );
 
@@ -1376,13 +1614,55 @@ export class Plugin extends ObsidianPlugin {
           await this.assertNoPendingMarkerRepair(row.targetPath);
         }
       }
+      const current = await this.withProgressModal(
+        'Reconcile preflight',
+        'Checking current note ownership and source folders before moving them.',
+        async () => {
+          if (await resolveExternalRootPath(this.settings.externalRootPath) !== plan.externalRootPath) {
+            return null;
+          }
+          const fresh = await readVaultBindings(this.app, this.getMarkdownNotePaths());
+          const checked = checkReconcileNotePaths(plan.rows, this.getMarkdownNotePaths(), plan.externalRootPath, fresh);
+          const { rows } = await checkReconcileLocations(
+            { ...plan, rows: checked },
+            this.locations,
+            this.settings.externalRootIgnorePatterns,
+            fresh.bindings.keys(),
+            'confirmation'
+          );
+          return { fresh, rows };
+        }
+      );
+      if (!current || await resolveExternalRootPath(this.settings.externalRootPath) !== plan.externalRootPath) {
+        new Notice('External root changed. Run reconcile again.');
+        return false;
+      }
+      const { fresh, rows } = current;
+      for (const [index, row] of rows.entries()) {
+        if (row.kind === 'conflict' && plan.rows[index]?.kind === 'move') {
+          new Notice(`Skipped move for ${row.notePath}. ${row.message}`);
+        }
+      }
+      if (!rows.some((row) => row.kind === 'move')) {
+        return false;
+      }
       const result = await this.withProgressModal(
         'Reconcile execution started',
         'Moving external folders according to the reconcile plan and writing a journal.',
         () =>
           executeReconcilePlan({
+            checkMove: async (row, markers) => this.checkMove(row, markers),
+            configuredRoot: () => this.settings.externalRootPath,
+            currentOwners: fresh.bindings.keys(),
+            ignorePatterns: this.settings.externalRootIgnorePatterns,
             journalRootPath: this.getJournalRootPath(),
-            plan
+            observedMarkers: (root, markers) => {
+              this.locations.observedMarkers(root, markers);
+            },
+            onSkippedMove: (row, message) => {
+              new Notice(`Skipped move for ${row.notePath}. ${message}`);
+            },
+            plan: { ...plan, rows }
           })
       );
       if (result.succeeded) {
@@ -1407,7 +1687,7 @@ export class Plugin extends ObsidianPlugin {
       'External folder drift report started',
       'Scanning the vault and external root to build the drift report.',
       async () => {
-        const { externalScan, vaultScan } = await this.collectScanContext();
+        const { externalScan, vaultScan } = await this.collectScanContext('Checking external folder drift');
         return {
           driftReport: buildDriftReport(vaultScan, externalScan),
           externalRootPath: externalScan.rootPath
@@ -1420,7 +1700,8 @@ export class Plugin extends ObsidianPlugin {
   }
 
   private async runSetupExecuteCommand(plan: SetupPlan): Promise<void> {
-    await this.runMutatingCommand('set up an external folder', async () => {
+    const label = plan.action === 'confirm-marker-restore' ? 'Checking imported marker' : undefined;
+    await this.runMutationWithScan('set up an external folder', label, async (control) => {
       if (plan.inspectionPolicy) {
         await this.assertSetupAdoptionOverlap(plan.targetPath);
       }
@@ -1430,7 +1711,7 @@ export class Plugin extends ObsidianPlugin {
         return false;
       }
       const activeFile = this.getMarkdownFileByPath(plan.notePath);
-      const currentPlan = await this.buildSetupPlanForFile(activeFile, plan.inspectionPolicy ? plan : undefined);
+      const currentPlan = await this.buildSetupPlanForFile(activeFile, plan, control);
       if (!haveSameSetupPlan(plan, currentPlan)) {
         new Notice('External folder setup preflight changed. Nothing was written; run setup again.');
         return false;
@@ -1489,16 +1770,23 @@ export class Plugin extends ObsidianPlugin {
     const plan = await this.buildSetupPlanForFile(activeFile);
     if (plan.action === 'open-existing') {
       if (plan.uuid) {
-        const expected = await inspectExpectedExternalFolder({ externalRootPath: this.settings.externalRootPath, notePath: activeFile.path, uuid: plan.uuid });
-        if (expected.kind === 'unmarked') {
+        const expected = await inspectExpectedExternalFolder({
+          externalRootPath: this.settings.externalRootPath,
+          notePath: activeFile.path,
+          uuid: plan.uuid
+        }).catch(() => undefined);
+        if (expected?.kind === 'unmarked') {
           await this.markerRepairs().preview(activeFile.path, expected.folderPath);
           return;
         }
       }
-      await this.runOpenExternalFolderCommand();
+      await this.runOpenExternalFolderCommand(activeFile);
       return;
     }
     if (plan.action === 'block') {
+      if (this.showNoteConflict(activeFile.path, plan.externalRootPath)) {
+        return;
+      }
       new Notice('External folder setup is blocked. Review the opened details.');
       new SetupPlanModal(
         this.app,
@@ -1532,6 +1820,12 @@ export class Plugin extends ObsidianPlugin {
       await this.markerRepairs().preview(journal.notePath, journal.targetPath, [], journal.journalPath);
       return;
     }
+    assertBindingNoteAllowed(journal.notePath, this.settings.templateExcludePatterns);
+    const conflict = findNotePathConflict(journal.notePath, this.getMarkdownNotePaths(), journal.externalRootPath);
+    if (conflict) {
+      new Notice(conflict.message);
+      return;
+    }
     if (journal.inspectionPolicy && !confirmed) {
       const current = await readSetupJournal(journal.journalPath);
       await this.assertSetupAdoptionOverlap(current.targetPath, journal.journalPath);
@@ -1545,15 +1839,13 @@ export class Plugin extends ObsidianPlugin {
       ).open();
       return;
     }
-    await this.runMutatingCommand('resume external folder setup', async () => {
+    const label = journal.action === 'confirm-marker-restore' ? 'Checking imported marker' : undefined;
+    await this.runMutationWithScan('resume external folder setup', label, async (control) => {
       if (journal.inspectionPolicy) {
         const current = await readSetupJournal(journal.journalPath);
         await this.assertSetupAdoptionOverlap(current.targetPath, journal.journalPath);
         const fresh = await this.checkScopedSetup(current.notePath, current);
-        if (
-          !confirmed?.inspectionPolicy || !fresh.inspectionPolicy || !sameAdoptionScope(confirmed.inspectionPolicy, fresh.inspectionPolicy)
-          || confirmed.mutationSequence !== this.mutationSequence
-        ) {
+        if (!confirmed?.inspectionPolicy || !haveSameSetupPlan(confirmed, fresh) || confirmed.mutationSequence !== this.mutationSequence) {
           throw new Error('Adoption checks changed. Review pending operation again.');
         }
         await updateSetupAdoptionJournal(journal.journalPath, fresh);
@@ -1567,23 +1859,23 @@ export class Plugin extends ObsidianPlugin {
       }
       await this.assertNoPendingMarkerRepair(journal.targetPath);
       const note = this.getMarkdownFileByPath(journal.notePath);
-      const identity = this.getActiveFileUuidValue(note);
+      const { identity } = await readMarkerRepairNote(this.app, note.path);
       if (identity.kind === 'invalid' || (identity.kind === 'valid' && identity.uuid !== journal.uuid)) {
         new Notice('Cannot resume setup because the note identity changed. Inspect the setup journal.');
         return false;
       }
-      const vaultScan = scanVault(this.app, this.settings.templateExcludePatterns);
+      const vaultScan = await readVaultBindings(this.app, this.getMarkdownNotePaths(), control?.signal);
       const ownerPath = vaultScan.bindings.get(journal.uuid);
       if (vaultScan.duplicatePaths.has(journal.uuid) || (ownerPath && ownerPath !== journal.notePath)) {
         new Notice('Cannot resume setup because its UUID now belongs to another vault note.');
         return false;
       }
-      const inspection = await inspectSetupTarget({
+      const inspection = await this.inspectTarget({
         externalRootPath: journal.externalRootPath,
         ignorePatterns: this.settings.externalRootIgnorePatterns,
         notePath: journal.notePath
       });
-      if (!isSetupResumeTargetSafe(inspection, journal, vaultScan)) {
+      if (!isBindingTargetSafe(inspection, journal, vaultScan)) {
         new Notice('Cannot resume setup because the expected folder topology changed. Inspect the setup journal.');
         return false;
       }
@@ -1591,10 +1883,7 @@ export class Plugin extends ObsidianPlugin {
         const externalScan = await this.withProgressModal(
           'Imported marker restoration resume scan started',
           'Rescanning the complete external root before restoring note identity.',
-          () =>
-            scanExternalRoot(journal.externalRootPath, {
-              ignorePatterns: this.settings.externalRootIgnorePatterns
-            })
+          () => this.scanRoot(journal.externalRootPath, 'Checking imported marker', control)
         );
         if (validateSetupMarkerUniqueness(journal.uuid, journal.targetPath, externalScan).length > 0) {
           new Notice('Cannot resume marker restoration because UUID uniqueness can no longer be proven.');
@@ -1623,7 +1912,7 @@ export class Plugin extends ObsidianPlugin {
       'Moved external folder suggestion scan started',
       'Scanning the vault and external root for unique equivalently named paths.',
       async () => {
-        const { externalScan, vaultScan } = await this.collectScanContext();
+        const { externalScan, vaultScan } = await this.collectScanContext('Finding moved folders');
         const notePaths = this.getMarkdownNotePaths();
         return {
           externalRootPath: externalScan.rootPath,
@@ -1641,7 +1930,34 @@ export class Plugin extends ObsidianPlugin {
     new MovedFolderSuggestionModal(this.app, report, this.getReportContext(externalRootPath)).open();
   }
 
+  private async scanRoot(root: string, label: string, control?: ExternalScanControl): Promise<ScanContext['externalScan']> {
+    const inspect = async (reservation: ExternalScanControl): Promise<ScanContext['externalScan']> =>
+      scanExternalRoot(root, { ...reservation, ignorePatterns: this.settings.externalRootIgnorePatterns });
+    const scan = await (control ? inspect(control) : this.scans.run(label, inspect));
+    this.locations.observed(scan);
+    return scan;
+  }
+
+  private showNoteConflict(notePath: string, root?: string): boolean {
+    const conflict = findNotePathConflict(notePath, this.getMarkdownNotePaths(), root);
+    if (!conflict) {
+      return false;
+    }
+    this.navigationUi.compare(
+      'Competing folder notes',
+      conflict.message,
+      conflict.notePaths.map((note) => ({
+        actions: [this.navigationUi.noteAction(note)],
+        text: note
+      }))
+    );
+    return true;
+  }
+
   private showUnexpectedError(error: unknown): void {
+    if (error instanceof ExternalScanBusyError) {
+      return;
+    }
     const message = error instanceof Error ? error.message : 'Command failed.';
     new Notice(message);
     this.logError('command failed unexpectedly', error);
@@ -1678,25 +1994,22 @@ export class Plugin extends ObsidianPlugin {
   }
 }
 
-function isSetupResumeTargetSafe(
+function isBindingTargetSafe(
   inspection: Awaited<ReturnType<typeof inspectSetupTarget>>,
-  journal: SetupJournal,
+  journal: BindingWrite,
   vaultScan: ReturnType<typeof scanVault>
 ): boolean {
   const reservation = findIdentifiedNoteConflict(
     buildExistingIdentifiedNoteTargets(vaultScan, inspection.externalRootPath, journal.notePath),
-    normalizePathForIdentity(inspection.targetPath)
+    normalizePathForIdentity(inspection.targetPath),
+    journal.notePath
   );
   const requiresMarker = journal.stage === 'frontmatter-write' || journal.stage === 'complete';
   const ownerPath = vaultScan.bindings.get(journal.uuid);
-  return inspection.errors.length === 0
+  return collectTopologyErrors(inspection).length === 0
     && !vaultScan.duplicatePaths.has(journal.uuid)
     && (!ownerPath || ownerPath === journal.notePath)
     && normalizePathForIdentity(inspection.targetPath) === normalizePathForIdentity(journal.targetPath)
-    && !inspection.targetIgnored
-    && inspection.ancestorMarkerPaths.length === 0
-    && inspection.descendantMarkerPaths.length === 0
-    && inspection.skippedDirectories.length === 0
     && !reservation
     && (!requiresMarker || (inspection.targetKind === 'directory' && inspection.targetMarkerUuids.length === 1))
     && inspection.targetMarkerUuids.every((uuid) => uuid === journal.uuid);

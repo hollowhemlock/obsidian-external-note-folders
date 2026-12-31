@@ -11,11 +11,11 @@ const VALID_UUID = '123e4567-e89b-42d3-a456-426614174000';
 const OTHER_UUID = '123e4567-e89b-42d3-a456-426614174001';
 
 describe('open external folder flow', () => {
-  it('does not inspect or scan external folders when identity is missing', () => {
+  it('checks for an enclosing owner or an unbound shortcut when identity is missing', () => {
     expect(chooseInitialOpenExternalFolderAction({
       expectedState: null,
       identity: { kind: 'missing' }
-    })).toEqual({ kind: 'notice-missing-identity' });
+    })).toEqual({ kind: 'resolve-enclosing-or-unbound' });
   });
 
   it('blocks invalid identity before expected folder inspection is required', () => {

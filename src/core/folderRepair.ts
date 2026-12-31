@@ -1,7 +1,8 @@
 import type { AuditSnapshot } from './auditTypes.ts';
 import type {
   AdoptionNoteChoice,
-  GroupAdoptionPlan
+  GroupAdoptionPlan,
+  NoteLayout
 } from './groupAdoption.ts';
 
 import { buildExternalRootIgnoreMatcher } from './externalRootIgnore.ts';
@@ -9,7 +10,9 @@ import {
   buildGroupAdoptionPlan,
   pathsOverlap
 } from './groupAdoption.ts';
+import { overlappingNotePaths } from './identifiedNoteTargets.ts';
 import { buildLeafReport } from './leafReport.ts';
+import { assertDistinctBindingPaths } from './notePathConflict.ts';
 import {
   deriveExternalFolderPath,
   normalizePathForIdentity
@@ -23,6 +26,7 @@ export function buildExternalRepair(
   ignorePatterns: string[] = []
 ): ReturnType<typeof buildSelectedReconcilePlan> {
   const binding = repairBinding(scan, folder);
+  assertDistinctBindingPaths(binding.note, binding.note, scan.notes.map((note) => note.relativePath), scan.externalRoot);
   const target = deriveExternalFolderPath(binding.note, scan.externalRoot);
   const matcher = buildExternalRootIgnoreMatcher(scan.externalRoot, ignorePatterns);
   if (matcher.errors.length || matcher.ignoresAbsoluteDirectoryPath(folder) || matcher.ignoresAbsoluteDirectoryPath(target)) {
@@ -34,21 +38,9 @@ export function buildExternalRepair(
   if (scan.markers.some((marker) => marker.folderPath !== folder && pathsOverlap(marker.folderPath, target))) {
     throw new Error('Destination overlaps another marker.');
   }
-  for (const note of scan.notes) {
-    if (note.relativePath === binding.note) {
-      // The selected note owns the destination.
-      continue;
-    }
-    let expected: string;
-    try {
-      expected = deriveExternalFolderPath(note.relativePath, scan.externalRoot);
-    } catch {
-      // Unsupported note paths cannot reserve a derived external destination.
-      continue;
-    }
-    if (normalizePathForIdentity(expected) === normalizePathForIdentity(target) || (note.hasExnf && pathsOverlap(expected, target))) {
-      throw new Error('Another note reserves the destination branch.');
-    }
+  const owners = scan.notes.filter((note) => note.hasExnf).map((note) => note.relativePath);
+  if (overlappingNotePaths(binding.note, owners, scan.externalRoot).length) {
+    throw new Error('Another note reserves the destination branch.');
   }
   const plan = buildSelectedReconcilePlan(scan.external, binding.note, binding.uuid, sequence);
   const row = plan.rows.find((item) => item.uuid === binding.uuid);
@@ -57,7 +49,14 @@ export function buildExternalRepair(
   }
   return { ...plan, markdownReport: `Move ${row.sourcePath} to ${row.targetPath}`, rows: [row], summaryText: 'Move one external folder' };
 }
-export function buildNoteRepair(scan: AuditSnapshot, folder: string, note: AdoptionNoteChoice, sequence: number, ignorePatterns: string[]): GroupAdoptionPlan {
+export function buildNoteRepair(
+  scan: AuditSnapshot,
+  folder: string,
+  note: AdoptionNoteChoice,
+  sequence: number,
+  ignorePatterns: string[],
+  layout: NoteLayout = 'beside'
+): GroupAdoptionPlan {
   const binding = repairBinding(scan, folder);
   if (binding.note !== note.path) {
     throw new Error('Binding changed.');
@@ -69,6 +68,7 @@ export function buildNoteRepair(scan: AuditSnapshot, folder: string, note: Adopt
   const plan = buildGroupAdoptionPlan({
     folderPath: folder,
     ignorePatterns,
+    layout,
     move: true,
     mutationSequence: sequence,
     note,

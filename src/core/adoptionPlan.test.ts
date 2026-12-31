@@ -17,11 +17,55 @@ import {
   haveSameAdoptionRows
 } from './adoptionPlan.ts';
 import { buildExnfMarkerFileName } from './marker.ts';
+import { deriveExternalFolderPath } from './pathPolicy.ts';
 
 const EXTERNAL_ROOT = path.resolve('X:/External');
 const EXISTING_UUID = '123e4567-e89b-42d3-a456-426614174000';
 
 describe('adoption plan', () => {
+  it.each(['Alpha/Alpha.md', 'Alpha/Child.md', 'Alpha.md'])('blocks only rows overlapping an invalid reservation at %s', (location) => {
+    const candidate = location === 'Alpha.md' ? 'Alpha/Research.md' : 'Alpha.md';
+    const directories = [candidate, 'Beta.md'].map((note) => deriveExternalFolderPath(note, EXTERNAL_ROOT));
+    const plan = buildAdoptionPlan({
+      externalScan: buildExternalScan({ directories }),
+      mutationSequence: 0,
+      notePaths: [candidate, location, 'Beta.md'],
+      vaultScan: buildVaultScan({ invalidFrontmatter: [{ location, message: 'Invalid UUID' }] })
+    });
+    expect(getAdoptionRows(plan).map((row) => row.notePath)).toEqual(['Beta.md']);
+    const blocked = plan.rows.find((row) => row.notePath === candidate);
+    expect(blocked?.kind).toBe('blocked-note');
+    expect(blocked?.kind === 'blocked-note' && blocked.message).toContain(location);
+    expect(plan.summary.prunedExistingBindings).toBe(0);
+  });
+
+  it('blocks a parent of an identified child too deep to mirror without hiding independent candidates', () => {
+    const child = `Alpha/${'123456789012/'.repeat(20)}Research.md`;
+    const directories = ['Alpha', 'Beta'].map((name) => path.join(EXTERNAL_ROOT, name));
+    const plan = buildAdoptionPlan({
+      externalScan: buildExternalScan({ directories }),
+      mutationSequence: 0,
+      notePaths: ['Alpha.md', child, 'Beta.md'],
+      vaultScan: buildVaultScan({ bindings: new Map([[EXISTING_UUID, child]]) })
+    });
+    expect(getAdoptionRows(plan).map((row) => row.notePath)).toEqual(['Beta.md']);
+    expect(plan.rows).toContainEqual(expect.objectContaining({ notePath: 'Alpha.md', reason: 'descendant-identified-note' }));
+  });
+
+  it('keeps logical branch reservations and leaf selection when the physical ancestor was shortened', () => {
+    const rootPath = path.resolve('/Backups', 'x'.repeat(100));
+    const name = 'a'.repeat(233 - rootPath.length);
+    const parent = `${name}.md`;
+    const child = `${name}/Research.md`;
+    const notePaths = [parent, child];
+    const directories = notePaths.map((note) => deriveExternalFolderPath(note, rootPath));
+    const input = { externalScan: buildExternalScan({ directories, rootPath }), mutationSequence: 0, notePaths };
+    const fresh = buildAdoptionPlan({ ...input, vaultScan: buildVaultScan() });
+    expect(getAdoptionRows(fresh).map((row) => row.notePath)).toEqual([child]);
+    const owned = buildAdoptionPlan({ ...input, vaultScan: buildVaultScan({ bindings: new Map([[EXISTING_UUID, parent]]) }) });
+    expect(owned.rows).toEqual([expect.objectContaining({ notePath: child, reason: 'ancestor-identified-note' })]);
+  });
+
   it('adopts exact one-to-one derived path matches', () => {
     const plan = buildAdoptionPlan({
       externalScan: buildExternalScan({

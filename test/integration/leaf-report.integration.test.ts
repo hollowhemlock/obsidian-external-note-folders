@@ -666,8 +666,16 @@ describe('shared leaf report integration', () => {
       const afterReset=layout.style.getPropertyValue('--leaf-tree-width');
       const expectedWidth=Math.max(320,Math.min(layout.clientWidth-24-320,(layout.clientWidth-24)*0.6));
       const reset=Math.abs(parseFloat(afterReset)-expectedWidth)<1;
-      root.style.width='600px';await wait();const narrow=getComputedStyle(divider).display==='none';
-      root.style.width='';await wait();const restored=getComputedStyle(divider).display!=='none';
+      // The host pane can stay below the 800px breakpoint even with no inline width.
+      const originalWidth=root.style.width;
+      let wide,narrow,restored;
+      try {
+        root.style.width='960px';await wait();wide=getComputedStyle(divider).display!=='none';
+        root.style.width='600px';await wait();narrow=getComputedStyle(divider).display==='none';
+        root.style.width='960px';await wait();restored=getComputedStyle(divider).display!=='none';
+      } finally {
+        root.style.width=originalWidth;await wait();
+      }
       sort.value='name';sort.dispatchEvent(new Event('change'));await wait();
       button('Needs review').click();await wait();
       const filtered=el.querySelector('.leaf-filter-metrics').querySelector('[data-metric=matchingFolders] dd').textContent==='2';
@@ -689,7 +697,7 @@ describe('shared leaf report integration', () => {
       const retainedPending=row('ReviewParent').dataset.tone==='conflict';
       const aborted=new AbortController();aborted.abort();try{await v.report.update(model,aborted.signal);}catch{}
       const cancelled=row('ReviewParent').dataset.tone==='conflict';
-      const answer={blue,staleGated,stable,refreshed,minimum,maximum,reset,narrow,restored,filtered,first,second,empty,cleared,pending,retainedPending,cancelled};
+      const answer={blue,staleGated,stable,refreshed,minimum,maximum,reset,wide,narrow,restored,filtered,first,second,empty,cleared,pending,retainedPending,cancelled};
       return JSON.stringify(answer);
     })()`);
     for (
@@ -701,6 +709,7 @@ describe('shared leaf report integration', () => {
         'minimum',
         'maximum',
         'reset',
+        'wide',
         'narrow',
         'restored',
         'filtered',

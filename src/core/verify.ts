@@ -81,21 +81,19 @@ export function buildVerifyReport(
   vaultScan: VaultScanResult,
   externalScan: ExternalScanResult
 ): VerifyReport {
-  const errors = [
-    ...formatDuplicateErrors('Vault', vaultScan.duplicatePaths),
-    ...formatDuplicateErrors('External root', externalScan.duplicatePaths),
-    ...formatDerivedPathCollisionErrors(vaultScan.bindings, externalScan),
-    ...vaultScan.invalidFrontmatter
-      .map((issue) => `Invalid frontmatter at ${issue.location}: ${issue.message}`),
-    ...externalScan.malformedMarkers
-      .map((issue) => `Malformed marker at ${issue.location}: ${issue.message}`),
-    ...(externalScan.markerConflicts ?? [])
-      .map((issue) => `Marker conflict at ${issue.location}: ${issue.message}`),
-    ...externalScan.accessErrors
-      .map((issue) => `External root access error at ${issue.location}: ${issue.message}`),
-    ...externalScan.ignoreErrors
-      .map((issue) => `Invalid external root ignore pattern ${issue.pattern}: ${issue.message}`)
-  ].sort();
+  const { errors, warnings } = collectScanIssues(vaultScan, externalScan);
+  const expectedFolders = new Map<string, string>();
+  if (!externalScan.accessErrors.length) {
+    for (const notePath of vaultScan.bindings.values()) {
+      try {
+        expectedFolders.set(notePath, deriveExternalFolderPath(notePath, externalScan.rootPath));
+      } catch (error: unknown) {
+        errors.push(`Cannot derive an external folder for ${notePath}: ${String(error)}`);
+      }
+    }
+    errors.push(...formatDerivedPathCollisionErrors(expectedFolders, externalScan));
+    errors.sort();
+  }
 
   const classificationOmitted = externalScan.accessErrors.length > 0 || externalScan.ignoreErrors.length > 0;
   const ignoreMatcher = buildExternalRootIgnoreMatcher(externalScan.rootPath, externalScan.ignorePatterns);
@@ -104,19 +102,15 @@ export function buildVerifyReport(
   const okRows: VerifyTableRow[] = [];
   const unavailable: string[] = [];
   const unavailableRows: VerifyTableRow[] = [];
-  const warnings = [
-    ...(externalScan.legacyMarkers ?? [])
-      .map((marker) => `Legacy marker at ${marker.markerPath} should be migrated to ${marker.uuid}.exnf.`),
-    ...formatIgnoredDirectoryWarnings(externalScan.ignoredDirectories),
-    ...externalScan.skippedDirectories
-      .map((issue) => `Skipped external directory at ${issue.location}: ${issue.message}`)
-  ];
   const warningRows: VerifyTableRow[] = [];
 
   if (!classificationOmitted) {
     for (const [uuid, notePath] of sortEntries(vaultScan.bindings)) {
       const boundFolderPath = externalScan.bindings.get(uuid);
-      const expectedFolderPath = deriveExternalFolderPath(notePath, externalScan.rootPath);
+      const expectedFolderPath = expectedFolders.get(notePath);
+      if (!expectedFolderPath) {
+        continue;
+      }
       if (ignoreMatcher.ignoresAbsoluteDirectoryPath(expectedFolderPath)) {
         ignoredRows.push({
           actualExternalFolder: boundFolderPath
@@ -178,7 +172,7 @@ export function buildVerifyReport(
       summaryText,
       unavailableRows: sortRows(unavailableRows),
       warningRows: sortRows(warningRows),
-      warnings: warnings.sort()
+      warnings
     }),
     ok: ok.sort(),
     okRows: sortRows(okRows),
@@ -186,8 +180,34 @@ export function buildVerifyReport(
     unavailable: unavailable.sort(),
     unavailableRows: sortRows(unavailableRows),
     warningRows: sortRows(warningRows),
-    warnings: warnings.sort()
+    warnings
   };
+}
+
+/** Verify and drift also report derived path collisions. Reconcile handles those per move. */
+export function collectScanIssues(vaultScan: VaultScanResult, externalScan: ExternalScanResult): { errors: string[]; warnings: string[] } {
+  const errors = [
+    ...formatDuplicateErrors('Vault', vaultScan.duplicatePaths),
+    ...formatDuplicateErrors('External root', externalScan.duplicatePaths),
+    ...vaultScan.invalidFrontmatter
+      .map((issue) => `Invalid frontmatter at ${issue.location}: ${issue.message}`),
+    ...externalScan.malformedMarkers
+      .map((issue) => `Malformed marker at ${issue.location}: ${issue.message}`),
+    ...(externalScan.markerConflicts ?? [])
+      .map((issue) => `Marker conflict at ${issue.location}: ${issue.message}`),
+    ...externalScan.accessErrors
+      .map((issue) => `External root access error at ${issue.location}: ${issue.message}`),
+    ...externalScan.ignoreErrors
+      .map((issue) => `Invalid external root ignore pattern ${issue.pattern}: ${issue.message}`)
+  ];
+  const warnings = [
+    ...(externalScan.legacyMarkers ?? [])
+      .map((marker) => `Legacy marker at ${marker.markerPath} should be migrated to ${marker.uuid}.exnf.`),
+    ...formatIgnoredDirectoryWarnings(externalScan.ignoredDirectories),
+    ...externalScan.skippedDirectories
+      .map((issue) => `Skipped external directory at ${issue.location}: ${issue.message}`)
+  ];
+  return { errors: errors.sort(), warnings: warnings.sort() };
 }
 
 function buildMarkdownReport(input: {
@@ -214,16 +234,11 @@ function buildMarkdownReport(input: {
 }
 
 function formatDerivedPathCollisionErrors(
-  vaultBindings: Map<string, string>,
+  expectedFolders: Map<string, string>,
   externalScan: ExternalScanResult
 ): string[] {
-  if (externalScan.accessErrors.length > 0) {
-    return [];
-  }
-
   const pathsByIdentity = new Map<string, { externalFolder: string; notePaths: string[] }>();
-  for (const notePath of vaultBindings.values()) {
-    const externalFolderPath = deriveExternalFolderPath(notePath, externalScan.rootPath);
+  for (const [notePath, externalFolderPath] of expectedFolders) {
     const identity = normalizePathForIdentity(externalFolderPath);
     const current = pathsByIdentity.get(identity);
     if (current) {

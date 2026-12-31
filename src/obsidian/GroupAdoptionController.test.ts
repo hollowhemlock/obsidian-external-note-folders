@@ -1,8 +1,12 @@
-import type { App } from 'obsidian';
+import type {
+  App,
+  PluginManifest
+} from 'obsidian';
 
 import { execFile } from 'node:child_process';
 import {
   existsSync,
+  readdirSync,
   statSync
 } from 'node:fs';
 import {
@@ -31,9 +35,12 @@ import {
   stringify
 } from 'yaml';
 
+import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type { GroupAdoptionPlan } from '../core/groupAdoption.ts';
+import type { GroupAdoptionHost } from './GroupAdoptionController.ts';
 
 import { buildNoteRepair } from '../core/folderRepair.ts';
+import { Plugin } from '../Plugin.ts';
 import { inspectAdoption } from '../storage/adoptionInspection.ts';
 // eslint-disable-next-line import-x/no-namespace -- Observe the shared inspection boundary without replacing its implementation.
 import * as adoptionInspection from '../storage/adoptionInspection.ts';
@@ -43,11 +50,27 @@ import {
   readGroupJournal,
   saveGroupJournal
 } from '../storage/groupAdoptionJournal.ts';
+import { findKnownMarkerConflicts } from '../storage/markerRepairInspection.ts';
+import { ExternalScanCoordinator } from './ExternalScanCoordinator.ts';
+import { FolderLocations } from './FolderLocations.ts';
 import { GroupAdoptionController } from './GroupAdoptionController.ts';
 import { checkSetupAdoption } from './setupAdoption.ts';
 
+const moveMessage = vi.hoisted(() => vi.fn());
+const confirmMove = vi.hoisted(() => ({ disabled: false, onclick: undefined as (() => void) | undefined }));
 vi.mock('obsidian', async (importOriginal) => ({
   ...await importOriginal<typeof import('obsidian')>(),
+  Modal: class {
+    public contentEl = {
+      createDiv: (): unknown => ({ empty: vi.fn() }),
+      createEl: (_tag: string, options?: { text: string }): unknown =>
+        options?.text === 'Confirm move' ? confirmMove : { createEl: vi.fn(), empty: vi.fn(), setText: moveMessage },
+      querySelectorAll: (): never[] => []
+    };
+
+    public open = vi.fn();
+    public titleEl = { setText: vi.fn() };
+  },
   parseYaml: (text: string): unknown => parse(text)
 }));
 
@@ -179,6 +202,28 @@ describe('folder adoption controller recovery', () => {
     expect(await readFile(f.absolute('Group.md'), 'utf8')).toContain(preview.plan.uuid);
   });
 
+  it.each([null, 'Old.md'])('rejects a replacement directory after preview and on resume for %s', async (source) => {
+    const f = await fixture();
+    const content = '---\nexnf: 11111111-1111-4111-8111-111111111111\n---\nBody';
+    if (source) {
+      await f.addNote(source, content);
+    }
+    const { file, plan } = await f.prepare(source);
+    const original = path.join(path.dirname(f.folder), 'Original');
+    await rename(f.folder, original);
+    await mkdir(f.folder);
+    await writeFile(path.join(f.folder, 'data.txt'), 'Unrelated');
+
+    await expect(f.controller.execute(plan, source ? content : null)).rejects.toThrow('directory changed');
+    expect(await f.controller.pending()).toEqual([]);
+    await expect(f.controller.resume(file)).rejects.toThrow('directory changed');
+    expect((await readGroupJournal(file)).stage).toBe('marker');
+    expect(await readdir(original)).toEqual([]);
+    expect(await readdir(f.folder)).toEqual(['data.txt']);
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.processFrontMatter).not.toHaveBeenCalled();
+  });
+
   it('blocks overlapping pending adoption before creating a second operation', async () => {
     const f = await fixture();
     const preview = await f.controller.preview(f.folder, null, false, new AbortController().signal);
@@ -218,6 +263,71 @@ describe('folder adoption controller recovery', () => {
     expect(await readGroupJournal(file!)).toMatchObject({ plan: { inspectionPolicy: checked.inspectionPolicy, uuid: preview.plan.uuid }, stage: 'complete' });
     expect(await readFile(marker, 'utf8')).toBe(bytes);
     expect((await readdir(f.folder)).filter((name) => name.endsWith('.exnf'))).toEqual([`${preview.plan.uuid}.exnf`]);
+  });
+
+  it.each([
+    ['Group/Child.md', 'Group'],
+    ['Group.md', 'Group/Child']
+  ])('binds %s in place to %s and resumes only its own marker after a Status scan', async (note, selected) => {
+    const f = await fixture();
+    const root = path.dirname(f.folder);
+    const folder = path.join(root, selected);
+    await mkdir(folder, { recursive: true });
+    await f.addNote(note, 'Keep this note');
+    const plugin = new Plugin(f.app, { id: 'review' } as PluginManifest);
+    plugin.settings = { ...plugin.settings, externalRootPath: root };
+    const commands = plugin as unknown as {
+      assertNoKnownConflict: NonNullable<GroupAdoptionHost['assertNoKnownConflict']>;
+      observeAudit: (scan: AuditSnapshot['external']) => Promise<void>;
+    };
+    f.assertNoKnownConflict.mockImplementation((...args) => commands.assertNoKnownConflict(...args));
+    f.observed.mockImplementation(async (snapshot) => commands.observeAudit(snapshot.external));
+    const { content, plan } = await f.controller.preview(folder, note, false, new AbortController().signal);
+    f.processFrontMatter.mockRejectedValueOnce(new Error('Interrupted note write'));
+    await expect(f.controller.execute(plan, content)).rejects.toThrow('Interrupted note write');
+    const [file] = await f.controller.pending();
+    const marker = path.join(folder, `${plan.uuid}.exnf`);
+    await writeFile(marker, 'original marker');
+    const other = path.join(root, 'Other');
+    await mkdir(other);
+    const copy = path.join(other, `${plan.uuid}.exnf`);
+    await writeFile(copy, '');
+    await commands.observeAudit((await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'unfiltered' })).external);
+    await expect(f.controller.resume(file!)).rejects.toThrow(other);
+    expect(await readFile(f.absolute(note), 'utf8')).toBe('Keep this note');
+    await rm(copy);
+    await f.controller.resume(file!);
+    expect(await readFile(f.absolute(note), 'utf8')).toContain(`exnf: ${plan.uuid}`);
+    expect(await readFile(marker, 'utf8')).toBe('original marker');
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(await f.controller.pending()).toEqual([]);
+  });
+
+  it('rechecks remembered markers after Status closes at preview, confirmation and resume without a root scan', async () => {
+    const f = await fixture();
+    await promisify(execFile)('git', ['init', f.folder]);
+    const ignored = path.join(f.folder, 'build');
+    await mkdir(ignored);
+    await writeFile(path.join(f.folder, '.gitignore'), 'build/\n');
+    const marker = path.join(ignored, '11111111-1111-4111-8111-111111111111.exnf');
+    await writeFile(marker, '');
+    f.assertNoKnownConflict.mockImplementation(async (root, target, uuid) => {
+      if ((await findKnownMarkerConflicts(root, target, uuid ?? '', [ignored])).length) {
+        throw new Error('Known marker conflict');
+      }
+    });
+    const signal = new AbortController().signal;
+    await expect(f.controller.preview(f.folder, null, false, signal)).rejects.toThrow('Known marker conflict');
+    await rm(marker);
+    const { plan } = await f.controller.preview(f.folder, null, false, signal);
+    await writeFile(marker, '');
+    await expect(f.controller.execute(plan, null)).rejects.toThrow('Known marker conflict');
+    expect(f.assertNoKnownConflict).toHaveBeenLastCalledWith(plan.externalRoot, f.folder, plan.uuid);
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), plan, null);
+    await expect(f.controller.resume(file)).rejects.toThrow('Known marker conflict');
+    expect(f.observed).not.toHaveBeenCalled();
+    expect(await readdir(f.folder)).not.toContain(`${plan.uuid}.exnf`);
+    expect(f.create).not.toHaveBeenCalled();
   });
 
   it('rechecks known conflicting markers beneath newly excluded directories on resume', async () => {
@@ -322,18 +432,346 @@ describe('folder adoption controller recovery', () => {
     expect(await readFile(path.join(f.folder, `${setup.uuid}.exnf`), 'utf8')).toBe('existing bytes');
   });
 
-  it('moves an already-bound note without changing its marker or UUID', async () => {
+  it.each(['beside', 'inside'] as const)('keeps the confirmed %s layout on resume after the default changes', async (layout) => {
+    const f = await fixture();
+    const other = layout === 'inside' ? 'beside' : 'inside';
+    const destination = layout === 'inside' ? 'Group/Group.md' : 'Group.md';
+    const alternative = layout === 'inside' ? 'Group.md' : 'Group/Group.md';
+    const preference = vi.spyOn(f.controller, 'noteLayout').mockReturnValue(layout);
+    const signal = new AbortController().signal;
+    const [preview, override] = await Promise.all([
+      f.controller.preview(f.folder, null, false, signal),
+      f.controller.preview(f.folder, null, false, signal, [], other)
+    ]);
+    expect(preview.plan.notePath).toBe(destination);
+    expect(override.plan.notePath).toBe(alternative);
+    expect(f.controller.noteLayout()).toBe(layout);
+    f.create.mockRejectedValueOnce(new Error('Interrupted creation'));
+    const result = await f.controller.executeForDialog(preview.plan, preview.content);
+    if (result.kind !== 'pending') {
+      throw new Error('Expected an interrupted operation.');
+    }
+    preference.mockReturnValue(other);
+    await f.controller.resume(result.journal);
+    expect(await readFile(f.absolute(destination), 'utf8')).toContain(preview.plan.uuid);
+    expect(existsSync(f.absolute(alternative))).toBe(false);
+    expect(await f.controller.pending()).toEqual([]);
+  });
+
+  it('blocks a new competing owner on confirmation and resume without writing a marker', async () => {
+    const f = await fixture();
+    const preview = await f.controller.preview(f.folder, null, false, new AbortController().signal);
+    await f.addNote('Group/Group.md', 'Other');
+    await expect(f.controller.execute(preview.plan, preview.content)).rejects.toThrow('same target');
+    const file = await createGroupJournal(path.join(path.dirname(f.folder), 'journals'), preview.plan, preview.content);
+    await expect(f.controller.resume(file)).rejects.toThrow('same target');
+    expect((await readGroupJournal(file)).stage).toBe('marker');
+    expect(await readdir(f.folder)).toEqual([]);
+    expect(f.create).not.toHaveBeenCalled();
+    expect(await readFile(f.absolute('Group/Group.md'), 'utf8')).toBe('Other');
+  });
+
+  it('leaves the confirmed marker and journal intact if an owner appears after an interrupted creation', async () => {
+    const f = await fixture();
+    const preview = await f.controller.preview(f.folder, null, false, new AbortController().signal, [], 'inside');
+    f.create.mockRejectedValueOnce(new Error('Interrupted creation'));
+    const result = await f.controller.executeForDialog(preview.plan, preview.content);
+    if (result.kind !== 'pending') {
+      throw new Error('Expected an interrupted operation.');
+    }
+    await f.addNote('Group.md', 'Other');
+    await expect(f.controller.resume(result.journal)).rejects.toThrow('same target');
+    expect(await readdir(f.folder)).toEqual([`${preview.plan.uuid}.exnf`]);
+    expect(await f.controller.pending()).toContain(result.journal);
+    expect(existsSync(f.absolute('Group/Group.md'))).toBe(false);
+    expect(await readFile(f.absolute('Group.md'), 'utf8')).toBe('Other');
+  });
+
+  it('retains markers from a rejected scoped preview without a full scan', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const child = path.join(f.folder, 'Archive');
+    await mkdir(child);
+    await writeFile(path.join(child, `${uuid}.exnf`), '');
+    await expect(f.controller.preview(f.folder, null, false, new AbortController().signal)).rejects.toThrow('Conflicting marker');
+    expect(f.observed).toHaveBeenCalledOnce();
+    expect(f.observed.mock.calls[0]?.[0].external.bindings.get(uuid)).toBe(child);
+  });
+
+  it('publishes duplicate marker sightings even when a repair or adoption preview is rejected', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    await f.addNote('Old.md', `---\nexnf: ${uuid}\n---\n`);
+    const copy = path.join(path.dirname(f.folder), 'Copy');
+    await mkdir(copy);
+    for (const folder of [f.folder, copy]) {
+      await writeFile(path.join(folder, `${uuid}.exnf`), '');
+    }
+    await expect(f.controller.repair(f.folder, 'external')).rejects.toThrow('unique');
+    await expect(f.controller.preview(f.folder, 'Old.md', true, new AbortController().signal)).rejects.toThrow('Conflicting marker');
+    expect(f.observed).toHaveBeenCalledTimes(2);
+    for (const [snapshot] of f.observed.mock.calls) {
+      expect(snapshot.external.duplicatePaths.get(uuid)?.sort()).toEqual([f.folder, copy].sort());
+    }
+    const abort = new AbortController();
+    abort.abort();
+    await expect(f.controller.preview(f.folder, 'Old.md', true, abort.signal)).rejects.toThrow();
+    expect(f.observed).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['adopt', 'move note'])('retains Status evidence through %s preview, confirmation and resume for an existing UUID', async (action) => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    await f.addNote('Old.md', content);
+    const signal = new AbortController().signal;
+    async function preview(): Promise<GroupAdoptionPlan> {
+      return (await f.controller.preview(f.folder, 'Old.md', false, signal)).plan;
+    }
+    if (action === 'move note') {
+      await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    }
+    const plan = action === 'move note'
+      ? buildNoteRepair(await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder)), f.folder, { aliases: [], path: 'Old.md' }, 0, [])
+      : await preview();
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), plan, content);
+    const malformed = await rememberChangedCopy(f, uuid);
+    if (action === 'move note') {
+      await f.controller.repair(f.folder, 'note');
+      expect(confirmMove.disabled).toBe(true);
+      expect(moveMessage).toHaveBeenLastCalledWith(expect.stringContaining(malformed));
+    } else {
+      await expect(preview()).rejects.toThrow(malformed);
+    }
+    await expect(f.controller.execute(plan, content)).rejects.toThrow(malformed);
+    await expect(f.controller.resume(file)).rejects.toThrow(malformed);
+    expect((await readGroupJournal(file)).stage).toBe('marker');
+    expect(await readdir(f.folder)).toEqual(action === 'move note' ? [`${uuid}.exnf`] : []);
+    expect(await readFile(f.absolute('Old.md'), 'utf8')).toBe(content);
+    expect(f.processFrontMatter).not.toHaveBeenCalled();
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(await f.controller.pending()).toEqual([]);
+  });
+
+  it('never recreates a missing marker when resuming a note-only repair', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    const marker = path.join(f.folder, `${uuid}.exnf`);
+    await f.addNote('Old.md', content);
+    await writeFile(marker, 'Original');
+    const scan = await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder));
+    const plan = buildNoteRepair(scan, f.folder, { aliases: [], path: 'Old.md' }, 0, []);
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), plan, content);
+    const saved = path.join(f.folder, 'saved-marker.txt');
+    await rename(marker, saved);
+
+    await expect(f.controller.resume(file)).rejects.toThrow('Marker');
+    expect((await readGroupJournal(file)).stage).toBe('marker');
+    expect(existsSync(marker)).toBe(false);
+    expect(await readFile(f.absolute('Old.md'), 'utf8')).toBe(content);
+    expect(f.processFrontMatter).not.toHaveBeenCalled();
+    expect(f.renameFile).not.toHaveBeenCalled();
+
+    await rename(saved, marker);
+    await f.controller.resume(file);
+    expect((await readGroupJournal(file)).stage).toBe('complete');
+    expect(await readFile(marker, 'utf8')).toBe('Original');
+  });
+
+  it('stops a note repair when a remembered copy becomes unreadable after the alias write', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    await f.addNote('Old.md', content);
+    await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    const snapshot = await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder));
+    const plan = buildNoteRepair(snapshot, f.folder, { aliases: [], path: 'Old.md' }, 0, []);
+    f.processFrontMatter.mockImplementationOnce(async (file, update) => {
+      await f.writeFrontmatter(file, update);
+      await rememberChangedCopy(f, uuid);
+    });
+    await expect(f.controller.execute(plan, content)).rejects.toThrow('Known marker cannot be checked');
+    expect(f.renameFile).not.toHaveBeenCalled();
+    const [file] = await f.controller.pending();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: false, stage: 'move' });
+    await rm(path.join(path.dirname(f.folder), 'Backup', 'bad.exnf'));
+    await f.controller.resume(file!);
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(f.processFrontMatter).toHaveBeenCalledOnce();
+  });
+
+  it('checks a remembered copy at preview and confirmation of a selected external move', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    await f.addNote('Old.md', `---\nexnf: ${uuid}\n---\n`);
+    const source = path.join(f.folder, `${uuid}.exnf`);
+    await writeFile(source, 'Original');
+    const backup = path.join(path.dirname(f.folder), 'Backup');
+    const invalid = path.join(backup, `${uuid}.exnf`);
+    await mkdir(invalid, { recursive: true });
+    f.assertNoKnownConflict.mockImplementation(async (root, target, id) => {
+      if (id === uuid) {
+        await findKnownMarkerConflicts(root, target, id, [backup]);
+      }
+    });
+    await expect(f.controller.repair(f.folder, 'external')).rejects.toThrow('Known marker cannot be checked');
+    await rm(invalid, { recursive: true });
+    await f.controller.repair(f.folder, 'external');
+    await mkdir(invalid);
+    confirmMove.disabled = false;
+    confirmMove.onclick?.();
+    await vi.waitFor(() => {
+      expect(moveMessage).toHaveBeenLastCalledWith(expect.stringContaining('Known marker cannot be checked'));
+    });
+    expect(await readFile(source, 'utf8')).toBe('Original');
+    expect(f.refresh).not.toHaveBeenCalled();
+  });
+
+  it('refreshes status once, after the confirmed external move releases the scan and mutation slots', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    await f.addNote('Old.md', `---\nexnf: ${uuid}\n---\n`);
+    await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    confirmMove.disabled = false;
+    await f.controller.repair(f.folder, 'external');
+    expect(f.refresh).not.toHaveBeenCalled();
+    confirmMove.onclick?.();
+    await vi.waitFor(() => {
+      expect(f.refresh).toHaveBeenCalledExactlyOnceWith(false, false);
+    });
+    expect(f.checkMove).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ notePath: 'Old.md', sourcePath: f.folder, uuid }), [uuid]);
+    expect(await readFile(path.join(path.dirname(f.folder), 'Old', `${uuid}.exnf`), 'utf8')).toBe('Original');
+    expect(existsSync(f.folder)).toBe(false);
+  });
+
+  it.each(['Alpha.md', 'Alpha/Research/Child.md'])('never assigns a moving source across a reservation by %s', async (owner) => {
+    const f = await fixture();
+    const source = 'Alpha/Research.md';
+    await f.addNote(source, 'Body');
+    const signal = new AbortController().signal;
+    const preview = await f.controller.preview(f.folder, source, true, signal);
+    const file = await createGroupJournal(path.join(f.absolute(''), 'journals'), preview.plan, preview.content);
+    await f.addNote(owner, '---\nexnf: 11111111-1111-4111-8111-111111111111\n---\n');
+    await expect(f.controller.preview(f.folder, source, true, signal)).rejects.toThrow(owner);
+    await expect(f.controller.execute(preview.plan, preview.content)).rejects.toThrow(owner);
+    await expect(f.controller.resume(file)).rejects.toThrow(owner);
+    expect(await readdir(f.folder)).toEqual([]);
+    expect(f.processFrontMatter).not.toHaveBeenCalled();
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(await readFile(f.absolute(source), 'utf8')).toBe('Body');
+  });
+
+  it('reserves broad checks through verification and permits targeted previews while busy', async () => {
+    const f = await fixture();
+    const content = '---\nexnf: 11111111-1111-4111-8111-111111111111\n---\nBody';
+    await f.addNote('Old.md', content);
+    const signal = new AbortController().signal;
+    const preview = await f.controller.preview(f.folder, 'Old.md', true, signal);
+    await f.scans.run('Status', async () => {
+      await expect(f.controller.preview(f.folder, 'Old.md', true, signal)).rejects.toThrow('Status');
+      await expect(f.controller.execute(preview.plan, content)).rejects.toThrow('Status');
+      expect((await f.controller.preview(f.folder, null, false, signal)).plan.inspectionPolicy).toBeDefined();
+      expect(await readdir(f.folder)).toEqual([]);
+    });
+    const run = vi.spyOn(f.scans, 'run');
+    f.renameFile.mockImplementationOnce(async (file, destination) => {
+      expect(f.scans.active?.label).toContain('folder adoption');
+      expect(f.scans.active?.cancel).toBeUndefined();
+      await rename(f.absolute(file.path), f.absolute(destination));
+    });
+    await f.controller.execute(preview.plan, content);
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(f.scans.active).toBeUndefined();
+    expect(await readFile(f.absolute('Group.md'), 'utf8')).toContain(preview.plan.uuid);
+  });
+
+  it.each(['beside', 'inside'] as const)('stops before moving %s if a child gains an identity during the alias write', async (layout) => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    const child = 'Group/Child.md';
+    await f.addNote('Old.md', content);
+    await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original');
+    const scan = await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder));
+    const plan = buildNoteRepair(scan, f.folder, { aliases: [], path: 'Old.md' }, 0, [], layout);
+    f.processFrontMatter.mockImplementationOnce(async (file, update) => {
+      await f.writeFrontmatter(file, update);
+      await f.addNote(child, '---\nexnf: 22222222-2222-4222-8222-222222222222\n---\n');
+    });
+
+    await expect(f.controller.execute(plan, content)).rejects.toThrow(child);
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(existsSync(f.absolute(plan.notePath))).toBe(false);
+    expect(await readFile(f.absolute('Old.md'), 'utf8')).toContain(uuid);
+    const [file] = await f.controller.pending();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: false, stage: 'move' });
+
+    await rename(f.absolute(child), f.absolute('Other.md'));
+    await f.controller.resume(file!);
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(f.processFrontMatter).toHaveBeenCalledOnce();
+    expect(await readFile(f.absolute(plan.notePath), 'utf8')).toContain(uuid);
+  });
+
+  it('rechecks competing paths immediately before moving a bound note', async () => {
+    const f = await fixture();
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const content = `---\nexnf: ${uuid}\n---\nBody`;
+    await f.addNote('Old.md', content);
+    await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Original bytes');
+    const scan = await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder));
+    const plan = buildNoteRepair(scan, f.folder, { aliases: [], path: 'Old.md' }, 0, []);
+    f.processFrontMatter.mockImplementationOnce(async (file, update) => {
+      await f.writeFrontmatter(file, update);
+      await f.addNote('Group/Group.md', 'Created while repairing');
+    });
+    await expect(f.controller.execute(plan, content)).rejects.toThrow('Group/Group.md');
+    expect(f.renameFile).not.toHaveBeenCalled();
+    expect(await readFile(path.join(f.folder, `${uuid}.exnf`), 'utf8')).toBe('Original bytes');
+    expect(await readFile(f.absolute('Group/Group.md'), 'utf8')).toBe('Created while repairing');
+    expect(await f.controller.pending()).toHaveLength(1);
+    const [file] = await f.controller.pending();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: false, stage: 'move' });
+
+    await rename(f.absolute('Group/Group.md'), f.absolute('Other.md'));
+    await f.controller.resume(file!);
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(f.processFrontMatter).toHaveBeenCalledOnce();
+    expect(await readFile(f.absolute('Group.md'), 'utf8')).toContain(uuid);
+    expect(await readFile(f.absolute('Other.md'), 'utf8')).toBe('Created while repairing');
+    expect(await f.controller.pending()).toEqual([]);
+  });
+
+  it('does not retry a rename that may already have changed links', async () => {
+    const f = await fixture();
+    await f.addNote('Old.md', 'Body');
+    const preview = await f.controller.preview(f.folder, 'Old.md', true, new AbortController().signal);
+    f.renameFile.mockRejectedValueOnce(new Error('Link update failed'));
+    await expect(f.controller.execute(preview.plan, preview.content)).rejects.toThrow('Link update failed');
+    const [file] = await f.controller.pending();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: true, stage: 'move' });
+    await expect(f.controller.resume(file!)).rejects.toThrow('interrupted rename');
+    expect(f.renameFile).toHaveBeenCalledOnce();
+    expect(await readGroupJournal(file!)).toMatchObject({ attempted: true, stage: 'move' });
+  });
+
+  it.each(['beside', 'inside'] as const)('moves an already-bound note %s without changing its marker or UUID', async (layout) => {
     const f = await fixture();
     const uuid = '11111111-1111-4111-8111-111111111111';
     const content = `---\nexnf: ${uuid}\naliases: Keep\n---\nBody`;
     await f.addNote('Old.md', content);
+    await f.addNote('Old/Research.md', 'Unchanged');
     await writeFile(path.join(f.folder, `${uuid}.exnf`), 'Preserve marker bytes');
     const scan = await scanAdoptionAudit(f.absolute(''), path.dirname(f.folder));
-    const plan = buildNoteRepair(scan, f.folder, { aliases: 'Keep', path: 'Old.md' }, 0, []);
+    const plan = buildNoteRepair(scan, f.folder, { aliases: 'Keep', path: 'Old.md' }, 0, [], layout);
+    const destination = layout === 'inside' ? 'Group/Group.md' : 'Group.md';
+    expect(plan.warnings.join(' ')).toContain('Old/Research.md');
     expect(await readFile(f.absolute('Old.md'), 'utf8')).toBe(content);
     await f.controller.execute(plan, content);
-    expect(await readFile(f.absolute('Group.md'), 'utf8')).toContain(uuid);
-    expect(await readFile(f.absolute('Group.md'), 'utf8')).toContain('Keep');
+    expect(await readFile(f.absolute(destination), 'utf8')).toContain(uuid);
+    expect(await readFile(f.absolute(destination), 'utf8')).toContain('Keep');
+    expect(await readFile(f.absolute('Old/Research.md'), 'utf8')).toBe('Unchanged');
     expect(await readFile(path.join(f.folder, `${uuid}.exnf`), 'utf8')).toBe('Preserve marker bytes');
     expect(await f.controller.pending()).toEqual([]);
   });
@@ -574,13 +1012,18 @@ function createFixture(root: string): {
   absolute: (relative: string) => string;
   addNote: (relative: string, content: string) => Promise<void>;
   app: App;
+  assertNoKnownConflict: ReturnType<typeof vi.fn<NonNullable<GroupAdoptionHost['assertNoKnownConflict']>>>;
+  checkMove: ReturnType<typeof vi.fn<NonNullable<GroupAdoptionHost['checkMove']>>>;
   completed: ReturnType<typeof vi.fn<(change: import('../core/verifiedBindingChange.ts').VerifiedBindingChange) => void>>;
   controller: GroupAdoptionController;
   create: ReturnType<typeof vi.fn<(relative: string, content: string) => Promise<TFile>>>;
   folder: string;
+  observed: ReturnType<typeof vi.fn<NonNullable<GroupAdoptionHost['observed']>>>;
   prepare: (source: null | string) => Promise<{ file: string; plan: GroupAdoptionPlan }>;
   processFrontMatter: ReturnType<typeof vi.fn<(file: TFile, update: (metadata: Record<string, unknown>) => void) => Promise<void>>>;
+  refresh: ReturnType<typeof vi.fn<(mutating: boolean, scanning: boolean) => void>>;
   renameFile: ReturnType<typeof vi.fn<(file: TFile, destination: string) => Promise<void>>>;
+  scans: ExternalScanCoordinator;
   templatePatterns: string[];
   writeFrontmatter: (file: TFile, update: (metadata: Record<string, unknown>) => void) => Promise<void>;
 } {
@@ -623,15 +1066,38 @@ function createFixture(root: string): {
       createFolder: async (relative: string): Promise<void> => mkdir(absolute(relative)),
       getAbstractFileByPath: (relative: string): null | TFile =>
         existsSync(absolute(relative)) && statSync(absolute(relative)).isFile() ? noteFile(relative) : null,
+      getMarkdownFiles: (): TFile[] =>
+        readdirSync(vaultRoot, { recursive: true })
+          .filter((file): file is string => typeof file === 'string' && file.endsWith('.md')).map((file) => noteFile(file.split(path.sep).join('/'))),
       read: async (file: TFile): Promise<string> => readFile(absolute(file.path), 'utf8')
     }
   } as unknown as App;
   const templatePatterns: string[] = [];
+  const scans = new ExternalScanCoordinator();
+  const assertNoKnownConflict = vi.fn<NonNullable<GroupAdoptionHost['assertNoKnownConflict']>>().mockResolvedValue(undefined);
+  const checkMove = vi.fn<NonNullable<GroupAdoptionHost['checkMove']>>().mockResolvedValue(undefined);
+  const observed = vi.fn<NonNullable<GroupAdoptionHost['observed']>>();
+  const refresh = vi.fn<(mutating: boolean, scanning: boolean) => void>();
+  let mutating = false;
   const completed = vi.fn<(change: import('../core/verifiedBindingChange.ts').VerifiedBindingChange) => void>();
   const controller = new GroupAdoptionController(app, 'review', {
+    assertNoKnownConflict,
     changed: vi.fn<() => void>(),
+    checkMove,
     completed,
-    mutate: async (operation): Promise<void> => operation(),
+    mutate: async (operation): Promise<void> => {
+      mutating = true;
+      try {
+        await operation();
+      } finally {
+        mutating = false;
+      }
+    },
+    observed,
+    refresh: (): void => {
+      refresh(mutating, !!scans.active);
+    },
+    scans,
     sequence: (): number => 0,
     settings: (): { externalRootIgnorePatterns: string[]; externalRootPath: string; templateExcludePatterns: string[] } => ({
       externalRootIgnorePatterns: [],
@@ -644,11 +1110,52 @@ function createFixture(root: string): {
     const file = await createGroupJournal(path.join(root, 'journals'), preview.plan, preview.content);
     return { file, plan: preview.plan };
   }
-  return { absolute, addNote, app, completed, controller, create, folder, prepare, processFrontMatter, renameFile, templatePatterns, writeFrontmatter };
+  return {
+    absolute,
+    addNote,
+    app,
+    assertNoKnownConflict,
+    checkMove,
+    completed,
+    controller,
+    create,
+    folder,
+    observed,
+    prepare,
+    processFrontMatter,
+    refresh,
+    renameFile,
+    scans,
+    templatePatterns,
+    writeFrontmatter
+  };
 }
 
 function noteFile(relative: string): TFile {
   const file = new TFile();
   file.path = relative;
   return file;
+}
+
+async function rememberChangedCopy(f: ReturnType<typeof createFixture>, uuid: string): Promise<string> {
+  const root = path.dirname(f.folder);
+  const backup = path.join(root, 'Backup');
+  const marker = path.join(backup, `${uuid}.exnf`);
+  const malformed = path.join(backup, 'bad.exnf');
+  await mkdir(backup);
+  await writeFile(marker, '');
+  const locations = new FolderLocations(f.app);
+  f.observed.mockImplementation((snapshot) => {
+    locations.observed(snapshot.external);
+  });
+  await f.observed(await scanAdoptionAudit(f.absolute(''), root, { statusScanMode: 'unfiltered' }));
+  expect(locations.known(root, uuid)).toContain(backup);
+  await rename(marker, malformed);
+  f.assertNoKnownConflict.mockImplementation(async (external, target, id = '') => {
+    const known = locations.knownForWrite(external, id, target);
+    if ((await findKnownMarkerConflicts(external, target, id, known)).length) {
+      throw new Error('Conflicting marker');
+    }
+  });
+  return malformed;
 }

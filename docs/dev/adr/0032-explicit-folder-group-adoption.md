@@ -33,6 +33,24 @@ reuse and legacy journals. For new-UUID adoption, the scoped policy below applie
 descendant notes may remain after explicit acknowledgment. Existing identities and
 unchecked overlapping topology block adoption. Bulk adoption retains ADR-0026.
 
+## Note layout and ownership
+
+The default creation and explicit note-move destination for `Alpha/` is
+`Alpha.md`. Users can prefer `Alpha/Alpha.md` and override either default in a
+preview. Both layouts derive the same expected path. Require distinct paths
+among eligible notes, including unassigned notes, before writing or resuming.
+A displayed preference cannot settle an existing dispute.
+
+Changing the choice rebuilds the preview. Retain the exact confirmed destination
+through journal recovery. Moving one note can change inheritance for notes
+left behind. Show that consequence before confirmation. Binding in place and
+moving an external folder preserve note paths.
+
+Check both the source and the destination for overlapping identified notes.
+The source receives its UUID before relocation, so interruption must leave
+that note safe in place. After a successful external move, release the
+mutation and scan reservations before refreshing Status in its original mode.
+
 ## Execution and Recovery
 
 ### Scoped new-UUID adoption (2026-10-06)

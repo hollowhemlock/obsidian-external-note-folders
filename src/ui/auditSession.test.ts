@@ -195,6 +195,67 @@ describe('audit tab session', () => {
     expect(session.model).toEqual({ ...previous, stale: true });
     expect(previous?.stale).not.toBe(true);
     expect(session.model?.stale).toBe(true);
+    expect(host.status).toHaveBeenLastCalledWith(expect.stringContaining('Results are stale.'), false);
+  });
+  it.each(['external root', 'vault root', 'exclusions', 'templates'])('drops a deferred unfiltered refresh after changing the %s', async (field) => {
+    const { host, snapshot } = fixture();
+    const context = host.scanContext();
+    const configuration = { ignorePatterns: [] as string[], templatePatterns: [] as string[] };
+    const gate = Promise.withResolvers<undefined>();
+    const busy = { message: 'Searching for Alpha', settled: gate.promise };
+    const busyScan = vi.fn(() => undefined as typeof busy | undefined);
+    const session = new AuditSession({
+      ...host,
+      busyScan,
+      configuration: (): typeof configuration => configuration,
+      scanContext: (): typeof context => ({ ...context })
+    });
+    snapshot.statusScanMode = 'unfiltered';
+    await session.refresh('unfiltered');
+    busyScan.mockReturnValue(busy);
+    await session.refreshAfterMutation('unfiltered');
+    if (field === 'external root') {
+      context.externalRoot = path.resolve('new-external');
+    } else if (field === 'vault root') {
+      context.vaultRoot = path.resolve('new-vault');
+    } else if (field === 'exclusions') {
+      configuration.ignorePatterns.push('Archive/');
+    } else {
+      configuration.templatePatterns.push('Templates/');
+    }
+    busyScan.mockReturnValue(undefined);
+    gate.resolve(undefined);
+    await gate.promise;
+    expect(host.scan).toHaveBeenCalledTimes(1);
+    expect(session.snapshot).toBe(snapshot);
+    expect(session.model?.stale).toBe(true);
+    expect(host.status).toHaveBeenLastCalledWith(expect.stringMatching(/stale.*changed/u), false);
+    await session.refresh();
+    expect(host.scan).toHaveBeenCalledTimes(2);
+    expect(host.scan).toHaveBeenLastCalledWith(expect.objectContaining({ statusScanMode: 'filtered' }));
+  });
+  it('preserves diagnostics while a competing scan is busy and never retries a declined request', async () => {
+    const { host } = fixture();
+    const gate = Promise.withResolvers<undefined>();
+    const busy = { message: 'Searching for Alpha', settled: gate.promise };
+    const busyScan = vi.fn(() => undefined as typeof busy | undefined);
+    const observed = vi.fn();
+    const session = new AuditSession({ ...host, busyScan, observed });
+    host.scan.mockRejectedValueOnce(new Error('Read failed'));
+    await session.refresh();
+    const failure = session.failure;
+    expect(failure?.error).toContain('Read failed');
+    busyScan.mockReturnValue(busy);
+    await session.refresh('unfiltered');
+    await session.refreshAfterMutation('filtered');
+    expect(busyScan).toHaveBeenLastCalledWith(true);
+    expect(host.status).toHaveBeenLastCalledWith(expect.stringContaining('Searching for Alpha'), false);
+    busyScan.mockReturnValue(undefined);
+    gate.resolve(undefined);
+    await gate.promise;
+    expect(session.failure).toBe(failure);
+    expect(host.scan).toHaveBeenCalledTimes(1);
+    expect(observed).not.toHaveBeenCalled();
   });
   it('retains first-failure diagnostics during retries and clears them only when an attempt finishes', async () => {
     const { host, session, snapshot } = fixture();
@@ -332,6 +393,54 @@ describe('audit tab session', () => {
     expect(session.failure?.error).toContain('source root');
     expect(session.failure?.error).toContain('Permission denied');
     expect(session.failure?.affectedPath).toBe(snapshot.externalRoot);
+  });
+
+  it('publishes observations only after cancellable report preparation finishes', async () => {
+    const { host, snapshot } = fixture();
+    const observed = vi.fn();
+    const session = new AuditSession({ ...host, observed });
+    const preparing = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    host.update.mockImplementationOnce(async () => {
+      preparing.resolve(undefined);
+      await release.promise;
+    });
+    const pending = session.refresh('unfiltered');
+    await preparing.promise;
+    session.cancel();
+    release.resolve(undefined);
+    await pending;
+    expect(observed).not.toHaveBeenCalled();
+    expect(session.snapshot).toBeUndefined();
+    expect(host.status).toHaveBeenLastCalledWith('Scan cancelled. No completed scan.', false);
+    await session.refresh('unfiltered');
+    expect(observed).toHaveBeenCalledExactlyOnceWith(snapshot);
+  });
+
+  it('keeps positive evidence from a superseded rescan without publishing an obsolete report or cancelled evidence', async () => {
+    const { host, snapshot, state } = fixture();
+    const observed = vi.fn();
+    const session = new AuditSession({ ...host, observed });
+    await session.refresh();
+    const previous = session.model;
+    observed.mockClear();
+    const next = structuredClone(snapshot);
+    const uuid = 'd03a808c-92b4-47be-825a-13fa489a11dc';
+    next.external.bindings.set(uuid, 'Alpha');
+    next.external.duplicatePaths.set(uuid, ['Alpha', 'Copy']);
+    host.scan.mockImplementationOnce(async () => {
+      state.activity++;
+      return next;
+    });
+    await session.refresh('unfiltered');
+    expect(session.model).toBe(previous);
+    expect(observed).toHaveBeenCalledExactlyOnceWith(next);
+    host.scan.mockImplementationOnce(async () => {
+      session.cancel();
+      return next;
+    });
+    await session.refresh();
+    expect(observed).toHaveBeenCalledOnce();
   });
 
   it('warns when mutation activity overlaps even if the sequence is unchanged', async () => {

@@ -30,17 +30,31 @@ To bind a folder that already exists, select it in **External folder status** an
 choose **Adopt this folder…**. Choose a suggested note or create one, inspect the
 preview, and confirm. Selecting a suggestion alone writes nothing. **Bind without
 moving** preserves a selected note's location; a different expected path is
-shown as **Path differs**. After adoption, the status and identity columns update
+shown as **Path differs**. The selected folder can be above or below that
+expected path. Resume checks the marker written by this operation and stops
+if another copy appears. After adoption, the status and identity columns update
 automatically so you can continue to the next folder without refreshing.
+
+Open recovery, Setup, Status and bulk adoption remember which directory you
+approved. If a different directory takes its place at the same path, review
+the new folder before binding it. Setup and bulk adoption check the marker
+before writing the note and verify both identities before reporting success.
 
 If an identified note's expected folder has lost its marker, use **Create missing
 marker**. Review the existing UUID and proposed marker path, then confirm
-**Create marker**. Do not assign a replacement UUID. If an operation was
+**Create marker**. The selected and expected paths must identify the same
+physical directory. If the directory changes after preview, review it again.
+Do not assign a replacement UUID. If an operation was
 interrupted, choose **Review pending operation** before trying another change.
 
 Path-drift moves retain stricter checks: incomplete scan coverage can disable a
 move even when the note and local marker match. The scoped adoption and missing-marker
-repair policies do not authorize moving an existing binding.
+repair policies do not authorize moving an existing binding. Reconcile checks
+both paths, their ancestors and included descendants at confirmation and
+before each rename. It checks vault ownership and remembered copies again
+for each move. If ownership changes, EXNF skips that move and can continue
+with other folders. A note-only move requires its existing marker even on
+resume. Use **Create missing marker** separately if that marker is missing.
 
 For details, see [the command reference](#commands),
 [External folder status](#external-folder-status), and
@@ -56,8 +70,9 @@ The current release supports:
 
 - Assigning an external folder identifier to the active note.
 - Setting up and opening an external folder for the active note in one command.
-- Opening the note's bound external folder.
-- Creating a bound external folder on first open for an already-identified note when no binding exists.
+- Opening a bound folder from its own note or from a supporting note below it.
+- Opening an existing unmarked directory by matching its path, without binding it.
+- Recovering a moved folder by UUID or explicitly creating one for an identified note.
 - Adopting exact note/folder matches from mixed existing external roots.
 - Suggesting equivalently named unassigned notes and external folders whose relative paths have diverged.
 - Scoped safety preflights before external-root mutations.
@@ -68,33 +83,34 @@ Reconcile is never automatic. The command builds a dry-run plan first and moves 
 
 ## Commands
 
-- `Assign external folder identifier`: Adds an `exnf` UUID to the active markdown note if one is missing. It never creates or changes external folders.
+- `Assign external folder identifier`: Adds an `exnf` UUID to the active Markdown note if one is missing. It checks the vault for competing paths and bindings above or below the note, even before an external root is configured. It never creates or changes external folders.
 - `Set up external folder`: The recommended one-command workflow. It creates and opens a missing expected folder immediately, confirms before binding an existing unmarked folder, and can explicitly restore one unique imported exact-path marker identity after a complete uniqueness scan.
-- `Open external folder`: Requires an existing valid `exnf` UUID and never assigns note identity. It opens the expected folder immediately when its marker matches; otherwise it runs an active-note recovery scan for fallback cases where the expected folder is missing, unmarked, malformed, or bound to another UUID.
+- **Open external folder** follows the active note's binding or an enclosing note's binding. Without either, it checks for a matching directory by path. [Open behavior and drift](#open-behavior-and-drift) covers competing locations, missing markers and optional searches. Open never assigns note identity.
 - `Adopt exact-path external folders`: Builds a leaf-first dry-run plan for exact derived-path matches from notes that do not already have `exnf` identity. When exact candidates overlap, only the deepest candidates are eligible, and targets overlapping an already-identified note or marked folder are blocked, so adoption never creates nested identities or bound folders. After confirmation, the command writes `<uuid>.exnf` markers first and note frontmatter second. The legacy command ID remains unchanged so existing hotkeys continue to work.
 - `Suggest moved external folder matches`: Builds a read-only report of unassigned notes and unmarked external folders with identical literal names but divergent relative paths. Only names that are unique among checked eligible paths are suggested; ambiguous names are summarized, and ignored or skipped subtrees are explicitly unchecked. This command never assigns UUIDs, writes markers, moves folders, or adopts a suggestion.
 - `Report external folder drift`: Read-only report that compares current note-derived external folder paths against existing external folders, highlights integrity errors, missing/orphaned/unexpected/occupied paths, and suggests likely matches.
 - `External folder status`: Opens or focuses the shared status tree for the active vault and external root. Defaults to filtering external folders using shared exclusions and repository Git ignore rules. Use the explicit unfiltered rescan for exhaustive external discovery. Inspect exact-path, YAML, and marker evidence; preview adoption or a selected binding repair before confirming. Refresh explicitly to rescan; Cancel retains the previous result. The existing command ID and hotkeys remain unchanged.
 - `Resume folder adoption…`: Lists pending single-folder operations, even when their markers hide them from the unmarked report. Revalidates before resuming. An uncertain rename requires manual inspection of note locations and links before verifying completion.
-- `Reconcile external folders`: Builds a dry-run move plan and, only after explicit confirmation, moves existing bound external folders to their current note-derived paths. It never deletes folders or marker files and stops on first failure.
+- `Reconcile external folders`: Previews moves to current note-derived paths. After confirmation, EXNF rechecks each owner and skips moves whose note was renamed, lost its UUID or shares a destination with another note. It also skips a move that would carry another binding or conflict with a remembered marker. Execution stops on the first filesystem failure and never deletes folders or markers.
 - `Migrate legacy marker files`: Builds a dry-run plan that renames legacy fixed `.exnf` markers to `<uuid>.exnf` and executes only after explicit confirmation.
 
 Every report and dry-run plan begins with the absolute active-vault path and configured external-root path. The same context is prepended to its copyable text so captured reports can be traced to the filesystem roots they describe.
 
-When Open external folder cannot confirm the expected folder immediately, its
-search popup explains why and shows the note, full expected folder path, external
-root being searched, and matching `<uuid>.exnf` filename. Recovery also checks
-legacy markers and folders with the expected name. The results explain whether a
-match was opened, duplicates need resolution, no match was found, or scan errors
-blocked recovery. Same-name candidates require review before association, and
-warnings disclose ignored or skipped folders that were not checked.
+Use **Default note layout** to choose **Beside folder** (`Alpha.md`, the default)
+or **Inside folder** (`Alpha/Alpha.md`) for new notes and explicit note moves.
+You can change the layout in the preview for one operation. The setting never
+moves existing notes. Both layouts expect `Alpha/`. Give each note a distinct
+expected path before establishing a binding, even if neither has a UUID.
+Supporting notes such as `Alpha/Research.md` can stay where they are.
 
 ## Pragmatic Solution
 
-Normal setup checks only the active note, its expected path, path ancestors, and
-an existing target subtree. It does not verify an unrelated broad external root.
-Restoring an imported marker is different: the plugin scans the complete
-non-ignored root because the UUID could also exist in another folder.
+Setup reads the active note and notes that could own the same branch, even
+when Obsidian has yet to index their frontmatter. Shortening a long external
+path preserves the original vault hierarchy for ownership checks. External
+checks cover the expected path, its ancestors, any existing target subtree
+and known conflicts. Restoring an imported marker also checks all eligible
+vault notes and the entire non-ignored root for duplicate identities.
 
 For canonical `<uuid>.exnf` markers, the filename is the whole identity. Marker
 contents are opaque and may be empty or contain arbitrary data; the plugin never
@@ -102,10 +118,10 @@ reads or rewrites them. Legacy fixed `.exnf` markers still require a strict UUID
 payload because their filename carries no identity.
 
 Delayed synchronization can place multiple UUID marker files in one folder.
-The plugin preserves every marker. If the note's marker is present, opening
-succeeds with a warning about the additional UUIDs; setup never overwrites or
-chooses among competing identities. Explicit exact-path restoration is a
-user-confirmed recovery action, not automatic reverse reconciliation.
+The plugin preserves every marker. When only one known folder matches the
+note's UUID, Open launches it and warns about any additional UUIDs. Setup
+never overwrites or chooses among competing identities. Restoring a marker
+at the expected path requires confirmation.
 
 ## Open the Bound Note from an External Folder
 
@@ -221,16 +237,52 @@ installation and platform-specific setup.
 
 ## Open Behavior and Drift
 
-`Open external folder` must not assign note identity. The recovery behavior keeps
-the expected-folder fast path: if the expected folder has a matching marker, it
-opens immediately and does not search elsewhere. If expected-folder inspection
-fails, the command runs an active-note-scoped recovery scan that can find the
-current UUID elsewhere, list exact-name candidates, and show a persistent
-copyable modal.
+Run **Open external folder** from a Markdown note. Ordinary navigation leaves
+your notes, markers and files unchanged.
 
-The recovery scan is not a full drift report. It is scoped to the active note and
-its exact-name candidates; full root-wide diagnosis still belongs to `Report
-external folder drift` and `Reconcile external folders`.
+- **Bound note.** Open checks the expected folder first. It also verifies any
+  other known locations for that UUID, including paths remembered on this
+  device across restarts. One verified match opens without a full scan.
+- **Supporting note.** If `Alpha.md` or `Alpha/Alpha.md` owns a binding,
+  `Alpha/Research.md` opens that owner's folder even if `Alpha/Research/`
+  exists. Turn off **Show enclosing folder notices** for quiet routine opens.
+  Competing paths and warnings are always explained.
+- **Unbound note with no enclosing binding.** `Software.md` can open an unmarked
+  `Software/` directly. If the folder belongs to another note, choose to open
+  the folder or that note, or cancel. If EXNF knows of other copies, you can
+  inspect each verified copy. A missing directory stays missing.
+- **Competing owners or locations.** Compare the notes and verified paths, including
+  differently named notes that resolve to the same folder. You
+  can inspect each verified folder without saving a preference. If a known
+  copy becomes unreadable, it stays visible as unchecked and no copy opens
+  automatically. A marker at the external root counts as conflict evidence.
+  Status omits the root from inspection choices and rechecks the selected
+  folder, note and UUID when you click **Inspect folder**.
+  Resolve the conflict before repairing a binding. EXNF remembers valid
+  markers even if other markers conflict or the original note changes
+  during a completed search. Cancelling a search discards its observations.
+  If you rename a note after Setup, Open can find the original folder without
+  another scan. Repair checks remembered copies before creating a marker.
+
+When a UUID cannot be located, Open asks before searching the external root.
+A malformed marker or an unchecked remembered copy still allows a search
+for a healthy copy. Inspect verified results while the conflict remains.
+Enable **Search automatically for moved folders** to skip the question.
+You can keep editing, follow progress or cancel. If you switch notes during
+any lookup, a notice offers to open or review the result when you are ready.
+Only one broad scan runs at a time across commands.
+If another scan is busy, retry when it finishes.
+
+An unresolved search can show exact-name candidates and recovery details.
+A supporting note can start a **Review missing marker** preview for its owner.
+Confirm **Create marker** only after checking the owner, UUID and target.
+Folder creation and candidate adoption require a separate choice from the
+identified note. Before writing, EXNF checks that one note owns the UUID and
+that the chosen destination has no conflicting binding above or below it.
+Delayed actions and confirmed moves check the resolved external root again.
+Two roots with visually identical names can be different directories. After
+changing the root or exclusions, run Open again for current recovery choices.
+Use **Report external folder drift** for a broader diagnosis.
 
 Detailed behavior lives in
 [`docs/dev/plans/open-external-folder-recovery.md`](docs/dev/plans/open-external-folder-recovery.md)
@@ -304,7 +356,12 @@ This setting applies to all plugin note scans and mutation preflights, separatel
 from external-folder ignore settings. Refresh **External folder status** after
 changing it. Scan details and exports disclose the configured patterns and count
 of excluded files or directory subtrees; coverage refers to eligible notes only.
-Ordinary unreadable or malformed notes still restrict adoption. Changing the
+For exact-path adoption, an unreadable note or invalid identity reserves its
+branch. The preview and confirmation also recheck remembered markers,
+including copies under newly excluded folders. EXNF reports blocked rows
+and keeps unrelated safe matches available. An
+identified note still reserves its branch when this device cannot fit its
+external path. Changing the
 patterns invalidates previews; legacy group-adoption recovery requires restoring
 its original patterns. Removing a pattern restores normal checks for those notes.
 Standalone audit commands continue to scan all notes by default.
@@ -324,19 +381,19 @@ Standalone audit commands continue to scan all notes by default.
 
 | Situation | `Open external folder` behavior | Whole-root report/reconcile behavior | References |
 | --- | --- | --- | --- |
-| Active note has no `exnf` | Stops and directs the user to `Set up external folder`. | Not treated as an external-folder binding. | [ADR-0001](docs/dev/adr/0001-vault-is-source-of-truth.md), [ADR-0023](docs/dev/adr/0023-open-external-folder-does-not-assign-identity.md), [ADR-0031](docs/dev/adr/0031-pragmatic-active-note-setup.md) |
+| Active note has no `exnf` | Follows an enclosing binding or checks the matching directory without assigning identity. | Path-only navigation leaves coverage unchanged. | [ADR-0023](docs/dev/adr/0023-open-external-folder-does-not-assign-identity.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
 | Unassigned note and expected folder is missing | `Set up external folder` creates an empty canonical marker, writes note identity marker-first through a setup journal, then opens the folder. | Missing unassigned paths are not bindings. | [ADR-0031](docs/dev/adr/0031-pragmatic-active-note-setup.md) |
 | Unassigned note and expected folder is unmarked | Setup scans the target topology and requires confirmation before binding it. | Exact-path adoption remains available for bulk work. | [ADR-0026](docs/dev/adr/0026-safe-partial-exact-adoption-with-external-root-ignore-patterns.md), [ADR-0031](docs/dev/adr/0031-pragmatic-active-note-setup.md) |
 | Unassigned note and expected folder has one imported UUID identity | Setup scans the complete non-ignored root and offers confirmation only when the UUID is unique and unused in the vault. Skipped evidence blocks restoration; configured ignores are disclosed as unchecked. | The marker remains orphan evidence until restored. | [ADR-0008](docs/dev/adr/0008-no-reverse-reconciliation.md), [ADR-0031](docs/dev/adr/0031-pragmatic-active-note-setup.md) |
 | Active note has invalid `exnf` | Stops before touching the external root. | Reported as an integrity error. | [ADR-0007](docs/dev/adr/0007-uuid-regeneration-and-manual-edits.md), [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0014](docs/dev/adr/0014-exnf-marker-format-and-validation.md) |
-| Expected folder has matching marker | Opens without a root scan. Additional UUID markers in that folder produce a warning and are never overwritten. | Reported as current plus stale/orphan/misplaced evidence. | [ADR-0015](docs/dev/adr/0015-external-folder-path-derivation.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md), [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
+| Expected folder has matching marker | Opens without a root scan unless there is a known competing match or unresolved conflict. Additional valid marker UUIDs in that folder produce a warning. | Reported as current plus stale/orphan/misplaced evidence. | [ADR-0015](docs/dev/adr/0015-external-folder-path-derivation.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md), [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
 | Canonical marker contains arbitrary or unreadable data | Content is not read; the canonical filename supplies identity. | Classified from the filename. | [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
-| Expected folder is missing | Runs the active-note recovery scan before offering create/open actions. | Can report a missing expected folder or an unexpected off-path folder if one exists. | [ADR-0002](docs/dev/adr/0002-missing-external-is-normal.md), [ADR-0015](docs/dev/adr/0015-external-folder-path-derivation.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
-| Expected folder exists without marker | Runs recovery discovery and offers the shared **Create missing marker** preview with fresh scoped checks. | Reported as an occupied target path when a bound folder is expected there. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md), [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
-| Expected folder has a malformed marker filename, malformed legacy marker content, or a different marker UUID | Does not open the expected path; runs recovery scan and shows the expected-path problem. | Reported as an integrity error or occupied target. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md), [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
-| Same UUID is bound somewhere else | If expected fast path failed, one off-path match can open with a persistent modal; duplicates block auto-open. | Reported as unexpected drift and can be reconciled explicitly. | [ADR-0006](docs/dev/adr/0006-reconcile-is-explicit.md), [ADR-0022](docs/dev/adr/0022-reconcile-planner-and-execution-contract.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
-| Marker has no matching vault note | Only shown by open recovery when it is an exact-name candidate or active-note-relevant warning. | Reported as an orphan bound folder. | [ADR-0008](docs/dev/adr/0008-no-reverse-reconciliation.md), [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md), [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
-| External root or expected path is inaccessible, outside root, or crosses a symlink/reparse point | Root/expected-path validation stops fail-closed; skipped descendant directories become recovery warnings. | Root access failures are errors; descendant unreadable directories are warnings and skipped. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0013](docs/dev/adr/0013-filesystem-boundary-and-path-identity.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
+| Identified note's expected folder is missing or marked with a different UUID | Checks known locations, then asks before searching by default. Never creates a replacement automatically. | Can report an absent or occupied path, or a binding elsewhere. | [ADR-0002](docs/dev/adr/0002-missing-external-is-normal.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
+| Identified note's expected folder exists without a marker | Can offer a missing-marker preview for the owner with fresh scoped checks. | Reported as an occupied target when a bound folder is expected there. | [ADR-0031](docs/dev/adr/0031-pragmatic-active-note-setup.md) |
+| A marker is malformed, unreadable, or conflicts with a legacy marker | Stops automatic opening of the affected destination. | Reported as an integrity issue. | [ADR-0027](docs/dev/adr/0027-uuid-named-marker-files.md) |
+| Same UUID is bound somewhere else | Opens one verified location. Known duplicate locations always require a manual choice, even when one path is expected. | Reports drift or duplicate identities. | [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
+| Marker has no matching vault note | An unbound note cannot use the marker to infer ownership. Review External folder status. | Reported as an orphan bound folder. | [ADR-0008](docs/dev/adr/0008-no-reverse-reconciliation.md) |
+| External root or expected path is inaccessible, outside root, or crosses a symlink/reparse point | An unavailable root stops Open. An unchecked expected path prevents automatic opening and writes. A bound note can still search and inspect other verified locations. | Root access failures are errors; descendant unreadable directories are warnings and skipped. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0013](docs/dev/adr/0013-filesystem-boundary-and-path-identity.md), [ADR-0025](docs/dev/adr/0025-active-note-open-recovery-scan.md) |
 | External root ignore pattern matches a folder | Ignored folders are invisible to recovery scans unless the expected folder itself is ignored, in which case expected-folder actions are disabled. | Ignored folders are not traversed; linked ignored folders are ignored/unchecked rather than healthy or missing. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0013](docs/dev/adr/0013-filesystem-boundary-and-path-identity.md), [ADR-0026](docs/dev/adr/0026-safe-partial-exact-adoption-with-external-root-ignore-patterns.md) |
 | Ignore settings contain `!`, Windows drive paths, or UNC paths | Invalid settings block the scan-dependent command with a clear error. | Invalid settings are global blockers because scan evidence would be ambiguous. | [ADR-0009](docs/dev/adr/0009-status-model.md), [ADR-0026](docs/dev/adr/0026-safe-partial-exact-adoption-with-external-root-ignore-patterns.md) |
 | Folder or marker arrives during setup execution | Execution-time inspection treats the plan as stale and does not overwrite the new evidence. | Later reports show the resulting evidence. | [ADR-0031](docs/dev/adr/0031-pragmatic-active-note-setup.md) |
@@ -347,8 +404,8 @@ Standalone audit commands continue to scan all notes by default.
 
 ## Obsidian Boundary
 
-Vault note reads use Obsidian's metadata cache, and `exnf` frontmatter writes use
-Obsidian's file manager. External-root scans, folder creation, marker writes,
+Open reads note identities through the vault adapter. Reports may use the metadata
+cache. Frontmatter writes use Obsidian's file manager. External-root scans, folder creation, marker writes,
 and file-manager launches use Node filesystem/process APIs because they operate
 outside the vault.
 
@@ -363,7 +420,7 @@ reconciliation.
 - Bulk adoption is strict, partial, and leaf-first: it only adopts deepest exact derived-path matches whose individual target row is safe. Existing bindings and planned leaves are pruned from a compact residual-tree summary; malformed, duplicate, and skipped evidence remains visible as grouped warnings or blocked candidates, while configured ignores appear as notices. Residual directories are informational and are never modified.
 - `Report external folder drift` is read-only and can be used before reconcile to inspect missing, orphaned, unexpected, occupied, and likely moved folders without changing the vault or external root.
 - `Open external folder` does not assign note identity. Use `Set up external folder` for the one-command workflow or `Assign external folder identifier` when identity should exist before a folder.
-- ADR-0025 recovery scans are active-note scoped, not a substitute for full drift reporting. Their start/progress modal is separate from the status window's cancellable physical audit and scheduled analysis.
+- Open searches focus on the selected UUID. Use **Report external folder drift** for a full report.
 - Concurrent UUID assignment across unsynced devices can create orphan external folders.
 - Sync tool conflicts in note frontmatter or external marker files are outside the plugin's repair scope; `Report external folder drift` surfaces the resulting state.
 - Fixed `.exnf` markers remain readable as deprecated legacy evidence. New writes create empty `<uuid>.exnf` files; run `Migrate legacy marker files` to rename old markers.
@@ -528,10 +585,12 @@ note reservations, or observed conflicting markers do block it. Ordinary child
 notes without identifiers do not block restoring the parent marker.
 
 Previously discovered locations for this UUID are rechecked before creation.
-A remaining match offers **Inspect existing binding**. Unknown locations outside
-the checked scope may still contain markers; this does not prove exhaustive
-uniqueness. Changes to eligibility or disclosed omission scope require a new
-preview. A matching marker that appears meanwhile is verified, never overwritten.
+If Status rediscovers a copy at a path where the marker was missing, EXNF
+stops before writing and asks you to review the repair again. A remaining
+match offers **Inspect existing binding**. Unknown locations outside the
+checked scope may still contain markers. Changes to eligibility or disclosed
+omission scope require a new preview. EXNF verifies a matching marker that
+appears in the meantime and never overwrites it.
 
 Marker-only repairs use the setup journal's `marker-write → complete` stages,
 never frontmatter writing. **Review pending operation** remains available after
@@ -810,7 +869,7 @@ For a drifted binding with complete checked coverage, selected-folder details of
 to match note** or **Move note to match external folder**. Both require a preview
 and explicit confirmation, fresh full scans, safe destinations, and mutation-lock
 checks. Folder moves include their subtree. Note moves relocate only the selected
-markdown file to `<external-relative-folder-path>.md`, preserve its UUID, and use
+Markdown file to the chosen beside-folder or inside-folder path, preserve its UUID, and use
 Obsidian link updates and alias preservation. Legacy markers must be migrated
 before a note move. Neither direction overwrites occupied destinations.
 Interrupted note moves use the existing adoption recovery journal; uncertain
@@ -841,8 +900,8 @@ an interrupted write instead offers the existing recovery flow. **Open note** in
 the resolved note without adopting it; the return notification restores the choices
 and triggers fresh checks.
 
-New notes default to the matching path (`Projects/Example.md`) and contain only
-`exnf` frontmatter. Existing notes default to **Bind without moving**. The preview
+New notes use the selected layout and contain only `exnf` frontmatter.
+Existing notes default to **Bind without moving**. The preview
 shows the future reconcile destination and known occupancy blockers. Alternatively,
 **Move note to match this folder** explicitly relocates or renames the note,
 preserving its old basename as an alias. Obsidian may ask whether to update links.
@@ -883,6 +942,8 @@ New-policy journals retain their inspection scope and known marker evidence. If
 omissions change after a partial write, **Review pending operation** offers updated
 checks for confirmation and resumes the same journal, preserving identity and completed
 effects. Older journals retain their original strict rules without migration.
+If a competing note blocks a move before the rename starts, resolve the
+conflict and use **Resume folder adoption** to retry the confirmed destination.
 An interrupted rename is never blindly repeated. Once the note is at the intended
 destination and links have been checked manually, **I checked links — verify
 completion** validates the binding and finishes the journal without another move.

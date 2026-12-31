@@ -36,22 +36,23 @@ the external root without changing vault frontmatter.
 
 ## Decision Outcome
 
-`Open external folder` must never create note identity. If the active note has no
-valid `exnf`, it stops and directs the user to an explicit assignment or adoption
-flow.
+`Open external folder` never generates a UUID, writes note frontmatter or
+restores note identity. [ADR-0031](0031-pragmatic-active-note-setup.md) covers
+explicit setup and restoration.
 
-ADR-0031 adds `Set up external folder` as that explicit one-command workflow. It does not weaken
-this command boundary: invoking `Open external folder` still never assigns or restores identity.
+An unassigned note may navigate through a bound folder note above it. If
+neither note supplies an identity, Open may inspect its exact mirrored
+directory. An existing unmarked directory opens directly. A directory bound to
+another verified note requires an explicit choice between the note and folder.
+Unknown or disputed ownership must remain visible. Invalid or unreadable
+identity cannot be treated as missing.
 
-For notes that already have a valid `exnf`, the command may inspect and mutate
-external-root state only to open, create, or explicitly adopt an external folder
-for that existing note identity. It must not generate a UUID, write note
-frontmatter, or otherwise make the active note identified as a side effect of
-opening.
-
-Fast-path and recovery-scan behavior for already-identified notes is owned by
-[ADR-0025](0025-active-note-open-recovery-scan.md). This ADR only owns the note
-identity boundary.
+Navigation leaves both stores unchanged. An explicit recovery action can
+create a folder or adopt a candidate only for an already identified note.
+A supporting note can request a marker-only repair preview for its verified
+owner. Confirmation writes only that owner's marker. Unclear ownership blocks
+repair. [ADR-0025](0025-active-note-open-recovery-scan.md) governs destination
+selection, search and inspection.
 
 ### Consequences
 
@@ -64,13 +65,9 @@ identity boundary.
 
 ### Negative / Trade-offs
 
-- Users must run one extra explicit command before opening a folder for a note
-  without identity
-- `Open external folder` can still mutate external-root state for an
-  already-identified note, so callers must distinguish note identity assignment
-  from folder marker adoption
-- Recovery-scan cost and modal behavior are decided separately and may change
-  while ADR-0025 is proposed
+- Path-only navigation does not establish a durable association across moves.
+- Callers must distinguish navigation from explicit recovery actions that
+  change external folders or markers.
 
 ## Pros and Cons of the Options
 
@@ -83,7 +80,7 @@ identity boundary.
 ### Split identity assignment from opening
 
 - Pros: Clear user intent, safer recovery, smaller mutation surface
-- Cons: Adds an explicit step for unassigned notes
+- Cons: Establishing a binding requires a separate explicit action
 - Why accepted: Best fit for a data-safety-oriented plugin
 
 ### Make `Open external folder` read-only forever

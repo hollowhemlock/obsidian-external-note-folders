@@ -5,13 +5,16 @@ import {
   Notice
 } from 'obsidian';
 
+import type { NoteLayout } from '../core/groupAdoption.ts';
 import type { GroupAdoptionController } from './GroupAdoptionController.ts';
 
 import {
   matchingNotePath,
   noteMatchReason
 } from '../core/groupAdoption.ts';
+import { NotePathConflictError } from '../core/notePathConflict.ts';
 import { AdoptionDialogState } from '../ui/adoptionDialogState.ts';
+import { addNoteLayoutSelector } from './noteLayout.ts';
 
 const CANDIDATE_LIMIT = 50;
 let nextDialogId = 0;
@@ -20,6 +23,7 @@ export class GroupAdoptionModal extends Modal {
   private chooseSuggestion: ((path: string) => void) | undefined;
   private executing = false;
   private inspecting = false;
+  private layout: NoteLayout;
   private recovery: string | undefined;
   private refresh: (() => void) | undefined;
   private renderChoices: (() => void) | undefined;
@@ -32,9 +36,10 @@ export class GroupAdoptionModal extends Modal {
 
   public constructor(app: App, private readonly adoption: GroupAdoptionController, private readonly folder: string, knownMarkerPaths: string[] = []) {
     super(app);
+    this.layout = adoption.noteLayout();
     this.state = new AdoptionDialogState(
       () => adoption.choices().map((note) => note.path),
-      (source, move, signal) => adoption.preview(folder, source, move, signal, knownMarkerPaths),
+      (source, move, signal) => adoption.preview(folder, source, move, signal, knownMarkerPaths, this.layout),
       () => {
         this.refresh?.();
       }
@@ -120,7 +125,13 @@ export class GroupAdoptionModal extends Modal {
     const create = modes.createEl('button', { attr: { role: 'radio' }, text: 'Create new note' });
     const bind = modes.createEl('button', { attr: { role: 'radio' }, text: 'Bind without moving' });
     const move = modes.createEl('button', { attr: { role: 'radio' }, text: 'Move note to match folder' });
+    const layout = addNoteLayoutSelector(root, this.adoption.externalRoot(), this.folder, this.layout);
+    layout.onchange = (): void => {
+      this.layout = layout.value === 'inside' ? 'inside' : 'beside';
+      this.state.retry();
+    };
     const status = root.createEl('p', { attr: { 'aria-live': 'polite', 'role': 'status' } });
+    const conflictActions = root.createDiv();
     const retry = root.createEl('button', { text: 'Retry checks' });
     const resume = root.createEl('button', { text: 'Resume folder adoption…' });
     const preview = root.createDiv({ attr: { 'aria-label': 'Adoption preview' }, cls: 'exnf-adoption-preview' });
@@ -146,7 +157,7 @@ export class GroupAdoptionModal extends Modal {
     const footer = root.createDiv({ cls: 'exnf-adoption-footer' });
     const close = footer.createEl('button', { text: 'Close' });
     const confirm = footer.createEl('button', { cls: 'mod-cta', text: 'Confirm adoption' });
-    const controls = [input, clear, open, create, bind, move, retry, checkbox];
+    const controls = [input, clear, open, create, bind, move, layout, retry, checkbox];
     let candidates: string[] = [];
     let active = -1;
     function hideSuggestions(): void {
@@ -296,6 +307,8 @@ export class GroupAdoptionModal extends Modal {
       bind.disabled ||= !state.source;
       move.disabled ||= !state.source;
       open.disabled ||= !state.source;
+      layout.hidden = state.source === undefined || state.mode === 'bind';
+      this.showConflicts(conflictActions);
       for (const [index, button] of buttons.entries()) {
         const checked = state.source !== undefined && state.mode === values[index];
         button.setAttribute('aria-checked', String(checked));
@@ -317,8 +330,8 @@ export class GroupAdoptionModal extends Modal {
     };
     const renderPreview = (): void => {
       const state = this.state;
-      const plan = state.preview?.plan;
-      noteValue.textContent = plan ? `${plan.sourcePath ?? '(new note)'} → ${plan.notePath}` : matchingNotePath(this.adoption.externalRoot(), this.folder);
+      const plan = state.phase === 'ready' ? state.preview?.plan : undefined;
+      noteValue.textContent = plan ? `${plan.sourcePath ?? '(new note)'} → ${plan.notePath}` : this.proposedPath();
       changes.textContent = 'Waiting for checks.';
       if (plan) {
         changes.textContent = 'Create a note and bind it to this folder.';
@@ -366,8 +379,7 @@ export class GroupAdoptionModal extends Modal {
     }
   }
 
-  private async inspect(): Promise<void> {
-    const source = this.state.source;
+  private async inspect(source = this.state.source): Promise<void> {
     if (!source) {
       return;
     }
@@ -390,6 +402,28 @@ export class GroupAdoptionModal extends Modal {
       new Notice(String(error));
       this.inspecting = false;
       this.open();
+    }
+  }
+
+  private proposedPath(): string {
+    return this.state.mode === 'bind' && this.state.source
+      ? this.state.source
+      : matchingNotePath(this.adoption.externalRoot(), this.folder, this.layout);
+  }
+
+  private showConflicts(parent: HTMLElement): void {
+    parent.empty();
+    if (!(this.state.failure instanceof NotePathConflictError)) {
+      return;
+    }
+    for (const path of this.state.failure.conflict.notePaths) {
+      if (this.app.vault.getAbstractFileByPath(path)) {
+        parent.createEl('button', { text: `Open ${path}` }).onclick = (): void => {
+          this.inspect(path).catch((error: unknown) => {
+            new Notice(String(error));
+          });
+        };
+      }
     }
   }
 }

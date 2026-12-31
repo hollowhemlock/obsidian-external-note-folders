@@ -15,6 +15,7 @@ import {
 } from './folderInspection.ts';
 import { auditIssueScope } from './folderInspectionBuild.ts';
 import { classifyLeafSegments } from './leafQuery.ts';
+import { findLegacyMarkerConflict } from './marker.ts';
 import { hasObservedBinding } from './observedBinding.ts';
 import {
   deriveExternalFolderPath,
@@ -96,18 +97,32 @@ export function* folderStatusSteps(scan: AuditSnapshot, tree: LeafTreeNode[]): G
       const target = deriveExternalFolderPath(note.relativePath, scan.externalRoot);
       expected.set(note.relativePath, target);
       add(byTarget, identity(target), note);
-      if (note.uuid) {
+      if (note.uuid || (byTarget.get(identity(target))?.length ?? 0) > 1) {
         ensure(target);
       }
     } catch { /* Invalid note paths have no target association. */ }
     yield;
   }
+  const unsafe = yield* unverifiedMarkerFolders(scan);
   for (const marker of scan.markers) {
     add(markers, identity(marker.folderPath), marker);
     if (marker.uuid) {
       add(foldersByUuid, marker.uuid, marker.folderPath);
     }
     yield;
+  }
+  function verified(folder: string, uuid: string): boolean {
+    const id = identity(folder);
+    const node = nodes.get(id);
+    if (id === root || node?.kind !== 'directory' || node.unchecked || unsafe.has(folder) || excluded.has(id)) {
+      return false;
+    }
+    // Distinct physical directories may have the same normalized tree key.
+    const local = markers.get(id)?.filter((marker) => marker.folderPath === folder) ?? [];
+    const valid = local.filter((marker): marker is { format: 'legacy' | 'uuid-named' } & typeof marker =>
+      marker.status === 'valid' && (marker.format === 'legacy' || marker.format === 'uuid-named')
+    );
+    return valid.length === local.length && valid.some((marker) => marker.uuid === uuid) && !findLegacyMarkerConflict(valid);
   }
   function enrich(node: LeafTreeNode): void {
     if (excluded.has(node.id)) {
@@ -128,6 +143,10 @@ export function* folderStatusSteps(scan: AuditSnapshot, tree: LeafTreeNode[]): G
       let association: LeafNoteMatch['association'] = 'uuid';
       if (atPath) {
         association = byIdentity ? 'exact+uuid' : 'exact';
+      }
+      if (atPath && note.uuid && (exact.length > 1 || !local.length)) {
+        const matchedFolders = [...new Set(foldersByUuid.get(note.uuid))].filter((folder) => verified(folder, note.uuid));
+        return { ...match(note), association, matchedFolders, uuid: note.uuid };
       }
       return { ...match(note), association };
     });
@@ -319,4 +338,22 @@ function presence(found: boolean, checked: boolean): EvidenceState {
     return 'present';
   }
   return checked ? 'absent' : 'unchecked';
+}
+
+/** Directories or links named like markers have no parsed marker record. */
+function* unverifiedMarkerFolders(scan: AuditSnapshot): Generator<void, Set<string>> {
+  const unsafe = new Set<string>();
+  for (const issue of scan.issues) {
+    if (issue.kind === 'marker' || issue.location.toLowerCase().endsWith('.exnf')) {
+      unsafe.add(path.dirname(issue.location));
+    }
+    yield;
+  }
+  for (const folder of scan.folders) {
+    if (folder.toLowerCase().endsWith('.exnf')) {
+      unsafe.add(path.dirname(folder));
+    }
+    yield;
+  }
+  return unsafe;
 }

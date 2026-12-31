@@ -6,7 +6,36 @@ import {
   it
 } from 'vitest';
 
-import { scanVault } from './scanVault.ts';
+import {
+  readVaultBindings,
+  scanVault
+} from './scanVault.ts';
+
+describe('fresh vault reads', () => {
+  it('reports individual unreadable and malformed notes for bulk adoption only', async () => {
+    const uuid = '11111111-1111-4111-8111-111111111111';
+    const app = {
+      vault: {
+        adapter: {
+          read: async (notePath: string) => {
+            if (notePath === 'Private.md') {
+              throw new Error('Access denied');
+            }
+            return notePath === 'Draft.md' ? '---\n# draft\n' : `---\nexnf: ${uuid}\n---\n`;
+          }
+        }
+      }
+    } as unknown as App;
+    const paths = ['Private.md', 'Draft.md', 'Owner.md'];
+    const result = await readVaultBindings(app, paths, undefined, 'adoption');
+    expect([...result.bindings]).toEqual([[uuid, 'Owner.md']]);
+    expect(result.invalidFrontmatter.map((issue) => issue.location)).toEqual(['Private.md', 'Draft.md']);
+    expect(result.invalidFrontmatter[0]?.message).toContain('Access denied');
+    expect(result.invalidFrontmatter[1]?.message).toContain('closing delimiter');
+    await expect(readVaultBindings(app, ['Private.md'])).rejects.toThrow('Access denied');
+    await expect(readVaultBindings(app, ['Draft.md'])).rejects.toThrow('closing delimiter');
+  });
+});
 
 describe('vault template exclusions', () => {
   it('uses the same scope for cached identities, duplicates, and invalid properties', () => {

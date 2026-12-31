@@ -24,6 +24,8 @@ import {
   assertExpectedMarkerMatches,
   ensureExpectedBoundExternalFolder,
   inspectExpectedExternalFolder,
+  inspectNavigationFolder,
+  navigationFolderExists,
   writeExpectedMarkerIfMissingOrMatching,
   writeExpectedMarkerIfUnmarked,
   writeMarkerToExistingUnmarkedFolder
@@ -37,6 +39,106 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 const VALID_UUID = '123e4567-e89b-42d3-a456-426614174000';
 const OTHER_UUID = '123e4567-e89b-42d3-a456-426614174001';
 const THIRD_UUID = '123e4567-e89b-42d3-a456-426614174002';
+
+describe('read-only navigation folder checks', () => {
+  const tempDirectories: string[] = [];
+
+  afterEach(async () => {
+    await Promise.all(tempDirectories.splice(0).map(async (folder) => rm(folder, { force: true, recursive: true })));
+  });
+
+  it('distinguishes a missing path from an unmarked directory without creating or traversing children', async () => {
+    const root = await createTempRoot(tempDirectories);
+    const parent = path.join(root, 'Projects');
+    const child = path.join(parent, 'Alpha');
+    expect(await inspectNavigationFolder(root, child)).toEqual({ exists: false, uuids: [] });
+    expect(await readdir(root)).toEqual([]);
+    await mkdir(child, { recursive: true });
+    await writeFile(markerPath(child), '');
+    expect(await inspectNavigationFolder(root, parent)).toEqual({ exists: true, uuids: [] });
+    expect(await readdir(parent)).toEqual(['Alpha']);
+  });
+
+  it('probes a child directory without reading its contents', async () => {
+    const root = await createTempRoot(tempDirectories);
+    const child = path.join(root, 'Research');
+    await mkdir(child);
+    await writeFile(path.join(child, '.exnf'), 'malformed');
+    vi.mocked(readdir).mockClear();
+    expect(await navigationFolderExists(root, child)).toBe(true);
+    expect(await navigationFolderExists(root, path.join(child, 'Missing'))).toBe(false);
+    expect(readdir).not.toHaveBeenCalled();
+  });
+
+  it('preserves each valid marker identity and counts matching legacy evidence once', async () => {
+    const root = await createTempRoot(tempDirectories);
+    const folder = path.join(root, 'Archive', 'Alpha');
+    await mkdir(folder, { recursive: true });
+    await writeFile(path.join(folder, '.exnf'), `${VALID_UUID}\n`);
+    expect(await inspectNavigationFolder(root, folder)).toEqual({ exists: true, uuids: [VALID_UUID] });
+    await writeFile(markerPath(folder), 'opaque');
+    await writeFile(markerPath(folder, OTHER_UUID), '');
+    expect(await inspectNavigationFolder(root, folder)).toEqual({ exists: true, uuids: [VALID_UUID, OTHER_UUID] });
+    expect(await readFile(markerPath(folder), 'utf8')).toBe('opaque');
+    await writeFile(path.join(folder, '.exnf'), THIRD_UUID);
+    await expect(inspectNavigationFolder(root, folder)).rejects.toThrow('Legacy marker');
+  });
+
+  it.each(['invalid.exnf', '.exnf'])('rejects malformed %s alongside a matching marker', async (name) => {
+    const root = await createTempRoot(tempDirectories);
+    const folder = path.join(root, 'Alpha');
+    await mkdir(folder);
+    await writeFile(markerPath(folder), '');
+    await writeFile(path.join(folder, name), 'invalid');
+    await expect(inspectNavigationFolder(root, folder)).rejects.toThrow(name);
+  });
+
+  it('rejects non-file markers, including junctions, instead of treating the folder as unmarked', async () => {
+    const root = await createTempRoot(tempDirectories);
+    const folder = path.join(root, 'Alpha');
+    const other = path.join(root, 'Other');
+    await mkdir(markerPath(folder), { recursive: true });
+    await mkdir(other);
+    await symlink(folder, markerPath(other), 'junction');
+    await expect(inspectNavigationFolder(root, folder)).rejects.toThrow('regular file');
+    await expect(inspectNavigationFolder(root, other)).rejects.toThrow('regular file');
+    await writeFile(markerPath(other, OTHER_UUID), '');
+    await expect(inspectExpectedExternalFolder({
+      externalRootPath: root,
+      notePath: 'Other.md',
+      rejectNonFileMarkers: true,
+      uuid: OTHER_UUID
+    })).resolves.toMatchObject({ kind: 'malformed-marker', markerPath: markerPath(other) });
+  });
+
+  it('rejects the root, unrelated and relative paths, traversal, files and links even before a missing child', async () => {
+    const root = await createTempRoot(tempDirectories);
+    const outside = await createTempRoot(tempDirectories);
+    const linked = path.join(root, 'Link');
+    const file = path.join(root, 'Payload');
+    await symlink(outside, linked, 'junction');
+    await writeFile(file, '');
+    await expect(inspectExpectedExternalFolder({
+      externalRootPath: root,
+      notePath: 'Link/Missing.md',
+      rejectNonFileMarkers: true,
+      uuid: VALID_UUID
+    })).rejects.toThrow('symbolic link');
+    for (const target of [root, outside, 'relative', `${linked}/../Other`, file, linked, path.join(linked, 'Missing')]) {
+      await expect(inspectNavigationFolder(root, target)).rejects.toThrow();
+      await expect(navigationFolderExists(root, target)).rejects.toThrow();
+    }
+  });
+
+  it('surfaces an unavailable root or failed listing without classifying the folder as missing', async () => {
+    const root = await createTempRoot(tempDirectories);
+    const folder = path.join(root, 'Alpha');
+    await expect(inspectNavigationFolder(folder, path.join(folder, 'Research'))).rejects.toThrow();
+    await mkdir(folder);
+    vi.mocked(readdir).mockRejectedValueOnce(new Error('unreadable'));
+    await expect(inspectNavigationFolder(root, folder)).rejects.toThrow('unreadable');
+  });
+});
 
 describe('bound external folder mutations', () => {
   const tempDirectories: string[] = [];
@@ -520,6 +622,14 @@ describe('bound external folder mutations', () => {
       markerWritten: true
     });
     expect(await readFile(markerPath(selectedFolderPath), 'utf8')).toBe('');
+  });
+
+  it('rejects a non-file marker at a candidate before writing', async () => {
+    const externalRootPath = await createTempRoot(tempDirectories);
+    const folderPath = path.join(externalRootPath, 'Archive', 'Alpha');
+    await mkdir(markerPath(folderPath, OTHER_UUID), { recursive: true });
+    await expect(writeMarkerToExistingUnmarkedFolder({ externalRootPath, folderPath, uuid: VALID_UUID })).rejects.toThrow('already marked');
+    await expect(readFile(markerPath(folderPath))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('does not overwrite a selected folder marker that appears before confirmation', async () => {

@@ -16,7 +16,8 @@ import {
   afterEach,
   describe,
   expect,
-  it
+  it,
+  vi
 } from 'vitest';
 
 import { EXNF_LEGACY_MARKER_FILE_NAME } from '../core/contracts.ts';
@@ -112,6 +113,89 @@ describe('external root scanning', () => {
     expect(result.accessErrors).toEqual([]);
     expect(result.skippedDirectories).toEqual([]);
     expect(result.bindings).toEqual(new Map([[VALID_UUID, folderPath]]));
+  });
+
+  it('reports progress across folders and counts markers only after reading them', async () => {
+    const root = path.resolve('external');
+    const progress = vi.fn();
+    const result = await scanExternalRoot(root, {
+      fileSystem: {
+        readDirectoryEntries: async (folder) =>
+          folder === root
+            ? [mockDirent('Alpha', 'directory'), mockDirent('Beta', 'directory')]
+            : [mockDirent(buildExnfMarkerFileName(VALID_UUID), 'file')],
+        readMarkerFile: async () => '',
+        resolveRealPath: async () => root
+      },
+      onProgress: progress
+    });
+    expect(progress).toHaveBeenCalledWith({ directories: 1, markers: 0 });
+    expect(progress).toHaveBeenLastCalledWith({ directories: 2, markers: 2 });
+    expect(result.duplicatePaths.get(VALID_UUID)).toEqual([path.join(root, 'Alpha'), path.join(root, 'Beta')]);
+  });
+
+  it.each(['resolve', 'directory', 'legacy'] as const)('propagates cancellation during a pending %s read without returning partial evidence', async (stage) => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<undefined>();
+    const pending = Promise.withResolvers<undefined>();
+    async function read(step: string): Promise<void> {
+      if (step === stage) {
+        started.resolve(undefined);
+        await pending.promise;
+      }
+    }
+    const root = path.resolve('external');
+    const scan = scanExternalRoot(root, {
+      fileSystem: {
+        readDirectoryEntries: async () => {
+          await read('directory');
+          return [mockDirent(EXNF_LEGACY_MARKER_FILE_NAME, 'file')];
+        },
+        readMarkerFile: async () => {
+          await read('legacy');
+          return VALID_UUID;
+        },
+        resolveRealPath: async () => {
+          await read('resolve');
+          return root;
+        }
+      },
+      signal: controller.signal
+    });
+    await started.promise;
+    controller.abort();
+    if (stage === 'directory') {
+      pending.reject(new Error('read failed while cancelling'));
+    } else {
+      pending.resolve(undefined);
+    }
+    await expect(scan).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('yields to cancellation while processing a single wide directory', async () => {
+    const entries = Array.from({ length: 4096 }, (_, index) => mockDirent(String(index), 'file'));
+    const controller = new AbortController();
+    let now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => ++now);
+    try {
+      const root = path.resolve('external');
+      const scan = scanExternalRoot(root, {
+        fileSystem: {
+          readDirectoryEntries: async () => {
+            setTimeout(() => {
+              controller.abort();
+            }, 0);
+            return entries;
+          },
+          readMarkerFile: async () => '',
+          resolveRealPath: async () => root
+        },
+        signal: controller.signal
+      });
+      await expect(scan).rejects.toMatchObject({ name: 'AbortError' });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('keeps root directory read failures as access errors', async () => {

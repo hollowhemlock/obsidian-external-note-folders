@@ -17,8 +17,7 @@ renamed outside the expected path.
 
 Marker filename details in the original version of this ADR were superseded by
 [ADR-0027](0027-uuid-named-marker-files.md). The recovery flow still applies:
-the fast path opens a matching expected marker, and the fallback scan enumerates
-the marker contract currently accepted by ADR-0027.
+verify expected and known marker locations before offering a broader search.
 
 The previous accepted behavior kept `Open external folder` local to the expected
 path only. That avoided expensive scans, but it also made a common recovery case
@@ -42,33 +41,53 @@ whether exact-name candidate folders were available for adoption.
 
 ## Decision Outcome
 
-`Open external folder` uses this model:
-
-1. Inspect the active note's derived expected folder.
-2. If the expected folder has a matching marker, open immediately and do not
-   scan the external root.
-   If additional UUID markers coexist in that folder, still open but show a
-   nonblocking warning directing the user to the drift report.
-3. If expected-folder inspection is anything other than matching bound, run an
-   active-note recovery scan across the external root.
-4. The recovery scan is complete for that invocation. It does not stop at the
-   first current-UUID marker because copied marker files can create duplicate
-   bindings.
-5. The recovery scan collects only active-note-relevant data:
-   - folders whose marker equals the active note UUID
-   - exact normalized-basename candidate folders for the expected folder name
-   - marker status for those candidates
-   - owner vault note when a candidate is bound to a UUID known in vault
-     metadata
-   - skipped descendant-directory warnings
-   - ignored descendant-directory summaries from external-root ignore settings
-6. If exactly one off-path folder is bound to the active note UUID, the command
-   opens that folder and shows a persistent recovery modal.
-7. If multiple folders are bound to the active note UUID, the command does not
-   auto-open. The recovery modal shows the duplicate markers and requires manual
-   decision or cleanup.
-8. If no active-UUID marker is found elsewhere, the modal shows exact-name
-   candidates and actions for safe creation/adoption.
+1. Resolve the active Markdown note and its eligible folder notes using
+   [ADR-0015](0015-external-folder-path-derivation.md). Check both supported
+   layouts. Compare in-memory vault paths for aliases introduced by
+   sanitization or shortening. Read only the relevant candidates.
+   A direct binding takes priority over an enclosing binding. When
+   multiple notes claim the same target, compare their verified locations
+   and allow a one-time choice. A layout preference cannot resolve ownership.
+2. An enclosing binding wins over a supporting note's matching directory.
+   Explain competing destinations even when routine notices are disabled.
+   Without a binding follow [ADR-0023](0023-open-external-folder-does-not-assign-identity.md).
+   Never search the root for a note that has no applicable UUID.
+3. Check the expected folder first, then recheck known locations for that
+   UUID. Remember relative paths per vault, device and root across restarts.
+   These are hints only. Discard a disproved location. Missing or incomplete
+   scan evidence cannot resolve a known conflict.
+4. Open a single verified destination without a broad scan. Other valid
+   UUID-named markers in that folder warrant a warning. Unsafe paths, malformed
+   evidence or conflicting legacy markers prevent automatic opening. Multiple
+   known folders for one UUID require explicit inspection, even when one is
+   expected. Keep unchecked locations visible and allow explicit inspection
+   of the verified copies. Retain positive observations from completed
+   inspections, including rejected scoped previews, verified writes and
+   uncancelled Status scans whose report was superseded. A cancelled scan
+   contributes no observations. Resolve aliases
+   to the same device root. Treat a UUID on the root itself as conflict evidence
+   until a fresh check disproves it. Never launch the root as a binding or
+   record a preferred copy.
+5. Ask before searching for an unresolved UUID by default. Automatic search
+   skips the question. A malformed marker, conflicting legacy marker or
+   unchecked remembered location still permits searching for a verified copy.
+   The same applies to an occupied or overlong expected path. Require explicit
+   inspection of a verified copy while the expected path remains unchecked.
+   Close the owner comparison when starting a search. Keep the editor usable
+   and show progress and Cancel.
+   At most one broad external scan may run across commands and tabs. Report
+   busy work and let the user retry. Cancellation suppresses late results and
+   cache updates. Keep the scan reserved until outstanding reads settle.
+6. Search the included root for all matching markers and exact-name candidates.
+   Never stop at the first match. Disclose skipped locations and report
+   errors separately from absence. Show recovery details for unresolved
+   results and offer safe actions only for an unambiguous owner.
+7. Recheck the source, owner, UUID, root and destination before acting on
+   delayed results. Verify the destination again after slow secondary checks.
+   A single verified match without conflicting evidence can open without a follow-up
+   dialog if the starting note is still active. After a note switch, offer
+   **Open** or **Review** without taking focus. Apply this rule to targeted
+   lookups and prompts as well as broad searches.
 
 ### Candidate Matching
 
@@ -76,18 +95,17 @@ Candidate matching is exact normalized basename equality only:
 
 - derive the expected folder basename from ADR-0015 path derivation
 - normalize Unicode to NFC
-- use ADR-0013 path identity for case sensitivity: compare according to the
-  configured external root's filesystem probe result, defaulting to
-  case-insensitive only when the probe is inconclusive
+- follow the platform defaults in ADR-0022. Windows and macOS comparisons
+  ignore case. Other platforms preserve case. The root-specific probe
+  described in ADR-0013 remains future work.
 - do not use fuzzy, suffix, tree-tail, or similarity matching
 
 ### Marker Format
 
 This ADR no longer owns marker filename selection. [ADR-0027](0027-uuid-named-marker-files.md)
 changes the marker filename contract to `<uuid>.exnf` and defines the legacy
-`.exnf` migration window. The active-note recovery rule remains unchanged:
-open immediately when the expected folder has the active note's marker, and
-scan only after expected-folder inspection fails.
+`.exnf` migration window. Matching legacy and UUID-named markers in the
+same folder count as one location.
 
 ### Relationship to Ignore Patterns
 
@@ -96,21 +114,29 @@ External-root ignore pattern semantics are governed by
 Ignored folders are not traversed and do not contribute marker evidence to the
 active-note recovery scan. If the expected folder itself is ignored, recovery can
 still explain that state but safe create/adopt actions for that ignored target
-are disabled.
+are disabled. Discard deferred recovery actions when the external or template
+exclusions change.
+
+### Recovery writes
+
+Before creating a folder or adopting a candidate, check for a single eligible
+vault owner of the UUID. Recheck the selected destination, its ancestors and
+included descendants for marker conflicts. A candidate may have a different
+path from the note's expected folder. A conflict specific to one candidate
+leaves unrelated safe candidates available.
 
 ### Missing marker in the expected folder
 
-An identified note with an unmarked expected folder offers the shared **Create
-missing marker** preview from ADR-0031. The selected identity is freshly read
-through the vault adapter before choosing recovery. Discovery and navigation
-remain available; their unrelated errors do not independently veto the scoped
-repair. Discovered locations for the selected UUID are passed to repair for fresh
-checks. Its own target/ancestor safety, ownership, topology, and exclusion checks
-authorize creation, never the legacy recovery availability flag.
+The shared [marker-only preview](0031-pragmatic-active-note-setup.md#marker-only-repair-for-an-identified-note)
+can start from the owner or a supporting note. Show the owner and exact
+marker before confirmation. Recheck inheritance, owner, target and all known
+locations for this UUID before writing. The preview's scoped safety checks
+govern creation. A successful search or a cache hit cannot authorize it.
+Keep folder creation and candidate adoption exclusive to the identified note.
 
 ### Out of Scope
 
-- Scan caps, cancellation, cache/indexing, or background indexing
+- Scan caps and background indexing
 - Full drift classification from within `Open external folder`
 - Changing marker payload schema
 
@@ -121,17 +147,15 @@ authorize creation, never the legacy recovery availability flag.
 - Correctly bound notes still open without external-root traversal
 - Failure paths can find moved/renamed active-note folders
 - Duplicate copied markers are visible before auto-opening
-- Users get persistent recovery context instead of transient notices
+- Editing can continue while a cancellable search runs
 - Full drift/orphan noise remains in explicit report/reconcile commands
 
 ### Negative / Trade-offs
 
 - Failure paths may traverse the whole external root
-- Duplicate current-UUID markers block auto-open unless the expected folder was
-  already valid
+- Direct checks cannot discover unknown copies elsewhere in the root
 - Exact-name candidates may miss plausible but renamed folders
-- Future ignore/caching decisions may be needed if large roots make recovery
-  scans too slow
+- Clearing device-local storage can require another search
 
 ## Pros and Cons of the Options
 

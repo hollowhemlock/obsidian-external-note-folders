@@ -1,21 +1,32 @@
 import type { WorkspaceLeaf } from 'obsidian';
 
+// eslint-disable-next-line import-x/no-nodejs-modules -- Rebase a scanned folder onto its resolved desktop root.
+import path from 'node:path';
 import {
   ItemView,
   TFile
 } from 'obsidian';
 
+import type { AuditSnapshot } from '../core/auditTypes.ts';
 import type { LeafRow } from '../core/leafQuery.ts';
 import type { VerifiedBindingChange } from '../core/verifiedBindingChange.ts';
 import type { AuditMutationState } from '../ui/auditSession.ts';
 import type { LeafReportView } from '../ui/leafReportView.ts';
+import type {
+  ExternalScanActivity,
+  ExternalScanCoordinator
+} from './ExternalScanCoordinator.ts';
+import type { NavigationOwner } from './navigationOwner.ts';
 
 import { runAuditSteps } from '../auditScheduler.ts';
 import { buildAuditExportSummary } from '../core/auditExportSummary.ts';
 import { buildAuditTableSteps } from '../core/auditReport.ts';
 import { folderStatusTable } from '../core/folderStatusCsv.ts';
 import { buildLeafReportSteps } from '../core/leafReport.ts';
-import { deriveExternalFolderPath } from '../core/pathPolicy.ts';
+import {
+  assertPathIsWithinRoot,
+  deriveExternalFolderPath
+} from '../core/pathPolicy.ts';
 import { inspectAdoption } from '../storage/adoptionInspection.ts';
 import {
   assertAuditRoots,
@@ -23,6 +34,7 @@ import {
 } from '../storage/auditPaths.ts';
 import { scanAdoptionAudit } from '../storage/auditScan.ts';
 import { writeAuditReports } from '../storage/auditWriter.ts';
+import { resolveExternalRootPath } from '../storage/boundExternalFolder.ts';
 import { AuditSession } from '../ui/auditSession.ts';
 import {
   AUDIT_CSV_NAMES,
@@ -35,18 +47,22 @@ export interface LeafReportTabOptions {
   adopt?: (folder: string, knownMarkerPaths: string[]) => void;
   createMissingMarker?: (notePath: string, folderPath: string, knownFolders: string[]) => Promise<void>;
   externalRoot: () => string;
+  inspectBinding?: (root: string, folder: string, notes: NavigationOwner[]) => Promise<void>;
   mutationState: () => AuditMutationState;
+  observed?: (snapshot: AuditSnapshot, resolvedRoot: string) => void;
   openTemplateSettings?: () => void;
   pending?: () => Promise<number>;
   pendingRepairs?: () => Promise<{ targetPath: string }[]>;
   repair?: (folder: string, direction: 'external' | 'note') => Promise<void>;
   resume?: () => Promise<void>;
   scanPatterns?: () => string[];
+  scans: ExternalScanCoordinator;
   templatePatterns?: () => string[];
 }
 
 export class LeafReportTab extends ItemView {
   private destination = '';
+  private readonly inspectionRoots = new WeakMap<AuditSnapshot, string>();
   private report: LeafReportView | undefined;
   private retryButton: HTMLButtonElement | undefined;
   private retryChange: undefined | VerifiedBindingChange;
@@ -155,6 +171,15 @@ export class LeafReportTab extends ItemView {
         externalRoot: this.options.externalRoot(),
         vaultRoot: (this.app.vault.adapter as { getBasePath?: () => string }).getBasePath?.() ?? ''
       },
+      inspectBinding: async (folder, notes) => {
+        const snapshot = this.session?.snapshot;
+        const root = snapshot && this.inspectionRoots.get(snapshot);
+        if (!snapshot || !root || !this.options.inspectBinding) {
+          throw new Error('Refresh external folder status to inspect this binding.');
+        }
+        assertPathIsWithinRoot(snapshot.externalRoot, folder);
+        await this.options.inspectBinding(root, path.resolve(root, path.relative(snapshot.externalRoot, folder)), notes);
+      },
       openFolder: async (folderPath) => {
         await openExistingAuditFolder(folderPath);
       },
@@ -171,21 +196,53 @@ export class LeafReportTab extends ItemView {
     this.session = new AuditSession({
       actionStatus: (message, busy): void => this.report?.status(message, busy, 'action'),
       analyze: async (snapshot, signal): Promise<import('../core/leafQuery.ts').LeafReportModel> => runAuditSteps(buildLeafReportSteps(snapshot), { signal }),
+      busyScan: (notify): ExternalScanActivity | undefined => {
+        const scans = this.options.scans;
+        if (notify) {
+          scans.reportBusy();
+        }
+        return scans.active;
+      },
       configuration: (): { ignorePatterns: string[]; templatePatterns: string[] } => ({
         ignorePatterns: [...(this.options.scanPatterns?.() ?? [])],
         templatePatterns: [...(this.options.templatePatterns?.() ?? [])]
       }),
       mutationState: this.options.mutationState,
+      observed: (snapshot): void => {
+        const root = this.inspectionRoots.get(snapshot);
+        if (root) {
+          this.options.observed?.(snapshot, root);
+        }
+      },
       scan: async (control): Promise<import('../core/auditTypes.ts').AuditSnapshot> => {
         const adapter = this.app.vault.adapter as { getBasePath?: () => string };
         const vaultRoot = adapter.getBasePath?.();
         const externalRoot = this.options.externalRoot();
         assertAuditRoots(vaultRoot, externalRoot);
-        return scanAdoptionAudit(vaultRoot, externalRoot, {
+        const options = {
           ...control,
           ignorePatterns: [...(this.options.scanPatterns?.() ?? [])],
           templateExcludePatterns: [...(this.options.templatePatterns?.() ?? [])]
-        });
+        };
+        return this.options.scans.run(
+          control.statusScanMode === 'unfiltered' ? 'Unfiltered external folder status' : 'External folder status',
+          async (scan) => {
+            // Keep the configured spelling for display. Pin this scan's root for observations and launches.
+            const root = await resolveExternalRootPath(externalRoot);
+            scan.signal.throwIfAborted();
+            const snapshot = await scanAdoptionAudit(vaultRoot, externalRoot, {
+              ...options,
+              onProgress: (counts): void => {
+                scan.onProgress(counts);
+                control.onProgress?.(counts);
+              },
+              signal: scan.signal
+            });
+            this.inspectionRoots.set(snapshot, root);
+            return snapshot;
+          },
+          { cancellable: true, ...(control.signal ? { signal: control.signal } : {}) }
+        );
       },
       scanContext: (): import('../ui/scanFailure.ts').ScanContext => ({
         externalRoot: this.options.externalRoot(),
@@ -278,7 +335,7 @@ export class LeafReportTab extends ItemView {
     if (!previous) {
       return;
     }
-    const { snapshot: evidence } = await inspectAdoption({
+    const { inspectionPolicy, snapshot: evidence } = await inspectAdoption({
       externalRoot: previous.externalRoot,
       ignorePatterns: this.options.scanPatterns?.() ?? [],
       knownMarkerPaths: this.knownMarkerPaths(),
@@ -286,6 +343,7 @@ export class LeafReportTab extends ItemView {
       templatePatterns: this.options.templatePatterns?.() ?? [],
       vaultRoot: previous.vaultRoot
     });
+    this.options.observed?.(evidence, inspectionPolicy.externalRoot);
     await this.session?.applyVerified({ ...previous, evidence, verifiedAt: evidence.finishedAt });
     this.retryChange = undefined;
     this.retryButton?.remove();

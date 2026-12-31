@@ -10,6 +10,7 @@ import {
   aliasesWithPreviousName,
   buildAdoptionResumeSnapshot,
   buildGroupAdoptionPlan,
+  confirmedNoteLayout,
   noteMatchReason
 } from './groupAdoption.ts';
 import {
@@ -18,6 +19,7 @@ import {
   queryLeaves
 } from './leafQuery.ts';
 import { buildLeafReport } from './leafReport.ts';
+import { deriveExternalFolderPath } from './pathPolicy.ts';
 
 const UUID = '11111111-1111-4111-8111-111111111111';
 function addNote(input: ReturnType<typeof fixture>, relativePath: string, uuid = ''): void {
@@ -143,6 +145,82 @@ describe('adoption resume evidence', () => {
 });
 
 describe('explicit folder group adoption', () => {
+  it('warns when a move breaks inheritance through a sanitized owner name', () => {
+    const input = fixture();
+    const note = { aliases: [], path: 'Old..md' };
+    addNote(input, note.path);
+    addNote(input, 'Old/Research.md');
+    expect(buildGroupAdoptionPlan({ ...input, move: true, note }).warnings.join(' ')).toContain('Old/Research.md');
+  });
+
+  it('retains logical descendants even when their paths cannot be mirrored', () => {
+    const input = fixture();
+    const child = `Projects/Example/${'123456789012/'.repeat(20)}Research.md`;
+    addNote(input, child);
+    expect(buildGroupAdoptionPlan(input).descendants).toEqual([child]);
+    input.snapshot.notes = [];
+    addNote(input, child, '223e4567-e89b-42d3-a456-426614174000');
+    expect(() => buildGroupAdoptionPlan(input)).toThrow(child);
+    addNote(input, 'Projects/Example.md');
+    expect(() => buildGroupAdoptionPlan({ ...input, note: { aliases: [], path: 'Projects/Example.md' } })).toThrow(child);
+  });
+
+  it('blocks reservations in a shortened branch for both in-place binding and pre-rename assignment', () => {
+    const input = fixture();
+    const root = path.resolve('/Backups', 'x'.repeat(100));
+    input.snapshot.externalRoot = root;
+    input.folderPath = path.join(root, 'Beta');
+    input.snapshot.folders = [input.folderPath];
+    const name = 'a'.repeat(233 - root.length);
+    const note = { aliases: [], path: `${name}/Research.md` };
+    addNote(input, note.path);
+    addNote(input, `${name}.md`, '223e4567-e89b-42d3-a456-426614174000');
+    input.snapshot.folders.push(deriveExternalFolderPath(note.path, root));
+    for (const move of [true, false]) {
+      expect(() => buildGroupAdoptionPlan({ ...input, move, note })).toThrow(`${name}.md`);
+    }
+  });
+
+  it.each(['inside', 'beside'] as const)('honors the %s layout only on creation and explicit note moves', (layout) => {
+    const input = fixture();
+    const target = layout === 'inside' ? 'Projects/Example/Example.md' : 'Projects/Example.md';
+    const create = buildGroupAdoptionPlan({ ...input, layout });
+    expect(create.notePath).toBe(target);
+    expect(confirmedNoteLayout(create)).toBe(layout);
+    const note = { aliases: ['Existing'], path: 'Old/Old.md' };
+    addNote(input, note.path);
+    addNote(input, 'Old/Research.md');
+    const move = buildGroupAdoptionPlan({ ...input, layout, move: true, note });
+    expect(move).toMatchObject({ aliases: ['Existing', 'Old'], notePath: target, sourcePath: note.path });
+    expect(move.warnings.join(' ')).toContain('Old/Research.md');
+    const bind = buildGroupAdoptionPlan({ ...input, layout, note });
+    expect(bind.notePath).toBe(note.path);
+    expect(bind.warnings.join(' ')).not.toContain('Old/Research.md');
+  });
+
+  it('allows an inside layout when the beside path would collapse to the parent folder', () => {
+    const input = fixture();
+    input.folderPath = path.join(input.folderPath, 'Example');
+    input.snapshot.folders.push(input.folderPath);
+    expect(() => buildGroupAdoptionPlan(input)).toThrow('does not map back');
+    expect(buildGroupAdoptionPlan({ ...input, layout: 'inside' }).notePath).toBe('Projects/Example/Example/Example.md');
+  });
+
+  it('requires distinct paths even when neither owner has a UUID', () => {
+    const input = fixture();
+    const paths = ['Projects/Example.md', 'Projects/Example/Example.md'];
+    for (const note of paths) {
+      addNote(input, note);
+    }
+    for (const source of paths) {
+      function bind(): void {
+        buildGroupAdoptionPlan({ ...input, note: { aliases: [], path: source } });
+      }
+      expect(bind).toThrow('Projects/Example.md');
+      expect(bind).toThrow('Projects/Example/Example.md');
+    }
+  });
+
   it('rejects excluded sources and destinations for binding, creation, and note moves', () => {
     const input = fixture();
     addNote(input, 'Draft.tpl.md');

@@ -79,5 +79,8 @@ describe('verified evidence revisions', () => {
     expect(merged.markers).toHaveLength(2);
     expect(merged.external.duplicatePaths.has(uuid)).toBe(true);
     expect(mergeVerifiedEvidence(merged, change)).toEqual(merged);
+    const first = path.join(original.externalRoot, 'Caf\u00e9');
+    const second = first.normalize('NFD');
+    expect(() => mergeVerifiedEvidence({ ...original, externalRoot: first }, { ...change, externalRoot: second })).toThrow('Report roots changed');
   });
 });

@@ -70,7 +70,7 @@ describe('adoption executor', () => {
     });
 
     expect(result.succeeded).toBe(true);
-    expect(calls).toEqual(['write-marker', 'assert-marker', 'write-note', 'assert-note']);
+    expect(calls).toEqual(['write-marker', 'assert-marker', 'write-note', 'assert-note', 'assert-marker']);
     expect(result.journal.completedAt).not.toBeNull();
     expect(result.journal.entries[0]?.outcome).toBe('success');
   });
@@ -188,7 +188,7 @@ describe('adoption executor', () => {
     });
 
     expect(resumedResult.succeeded).toBe(true);
-    expect(calls).toEqual(['assert-marker', 'write-note', 'assert-note']);
+    expect(calls).toEqual(['assert-marker', 'write-note', 'assert-note', 'assert-marker']);
     expect(resumedResult.journal.completedAt).not.toBeNull();
   });
 

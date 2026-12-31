@@ -75,16 +75,17 @@ export async function createSetupTargetExclusively(
   }
 }
 
-export async function inspectSetupTarget(input: {
-  directoryPolicy?: (directory: string) => Promise<null | string>;
-  externalRootPath: string;
-  ignorePatterns: readonly string[];
-  notePath: string;
-  shallow?: boolean;
-  signal?: AbortSignal;
-}): Promise<SetupTargetInspection> {
+export async function inspectSetupTarget(
+  input: {
+    directoryPolicy?: (directory: string) => Promise<null | string>;
+    externalRootPath: string;
+    ignorePatterns: readonly string[];
+    shallow?: boolean;
+    signal?: AbortSignal;
+  } & ({ notePath: string } | { targetPath: string })
+): Promise<SetupTargetInspection> {
   const externalRootPath = await resolveExternalRootPath(input.externalRootPath);
-  const targetPath = deriveExternalFolderPath(input.notePath, externalRootPath);
+  const targetPath = 'targetPath' in input ? path.resolve(input.targetPath) : deriveExternalFolderPath(input.notePath, externalRootPath);
   assertPathIsWithinRoot(externalRootPath, targetPath);
   const ignoreMatcher = buildExternalRootIgnoreMatcher(externalRootPath, input.ignorePatterns);
   const inspection: SetupTargetInspection = {
@@ -208,6 +209,7 @@ async function inspectAncestors(
         return;
       }
       const markers = await readDirectoryMarkers(currentPath, inspection.errors);
+      recordMarkers(inspection, currentPath, markers);
       inspection.ancestorMarkerPaths.push(...markers.map((marker) => marker.markerPath));
     } catch (error: unknown) {
       if (isMissingError(error)) {
@@ -262,6 +264,12 @@ async function readDirectoryMarkersFromEntries(
   return markers;
 }
 
+function recordMarkers(inspection: SetupTargetInspection, folderPath: string, markers: readonly { uuid: string }[]): void {
+  for (const { uuid } of markers) {
+    (inspection.observedMarkers ??= []).push({ folderPath, uuid });
+  }
+}
+
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Unknown filesystem error.';
 }
@@ -283,6 +291,7 @@ async function walkTarget(
   }
 
   const markers = await readDirectoryMarkersFromEntries(directoryPath, entries, inspection.errors);
+  recordMarkers(inspection, directoryPath, markers);
   if (directoryPath === targetPath) {
     inspection.targetMarkerUuids.push(...markers.map((marker) => marker.uuid));
     inspection.legacyMarkerPaths.push(

@@ -25,8 +25,8 @@ export interface VerifiedBindingChange {
 export function mergeVerifiedEvidence(baseline: AuditSnapshot, change: VerifiedBindingChange): AuditSnapshot {
   const fresh = change.evidence;
   if (
-    normalizePathForIdentity(baseline.externalRoot) !== normalizePathForIdentity(change.externalRoot)
-    || normalizePathForIdentity(baseline.vaultRoot) !== normalizePathForIdentity(change.vaultRoot)
+    path.resolve(baseline.externalRoot) !== path.resolve(change.externalRoot)
+    || path.resolve(baseline.vaultRoot) !== path.resolve(change.vaultRoot)
   ) {
     throw new Error('Report roots changed; refresh the report.');
   }

@@ -56,7 +56,7 @@
         "T0",
         "R0"
       ],
-      "notes": "Holds a sandbox recovery scan pending to inspect the actual progress modal, full selectable wrapping paths, marker filename, ignore disclosure, and subsequent no-match result."
+      "notes": "Checks the search question, selectable paths, cancellation control, nonblocking progress and no-match recovery."
     },
     {
       "kind": "semantic-fixture",
@@ -526,6 +526,94 @@
         "J15"
       ],
       "notes": "Existing regression keeps completed journals complete after report publication fails; read-only retry does not repeat adoption."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "supporting-and-unbound-navigation",
+      "testPath": "src/obsidian/FolderNavigation.test.ts",
+      "stateIds": [
+        "V2",
+        "V3",
+        "V10",
+        "V12",
+        "V15",
+        "V21",
+        "T4",
+        "T11",
+        "R2",
+        "R3"
+      ],
+      "notes": "Checks root-level duplicates across restarts, marker swaps during delayed checks, searches with malformed or unchecked evidence, editor access, inherited notices, cache isolation, cancellation and focus after note switches."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "recovery-write-preflight",
+      "testPath": "src/Plugin.setup.test.ts",
+      "stateIds": [
+        "V2",
+        "V3",
+        "V7",
+        "V14",
+        "T23",
+        "T24"
+      ],
+      "notes": "Assign, Setup and bulk adoption check overlapping notes without relying on cached metadata. Recovery rechecks ownership, exclusions and marker topology, including remembered conflicts below ignored directories and through a root alias."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "verified-adoption-and-busy-scans",
+      "testPath": "src/Plugin.scans.test.ts",
+      "stateIds": [
+        "V15",
+        "R3"
+      ],
+      "notes": "Verified adoptions feed navigation and duplicate detection. Busy commands leave the active scan valid."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "setup-target",
+      "scenario": "distinct-note-paths",
+      "testPath": "src/Plugin.setup.test.ts",
+      "stateIds": [
+        "V11"
+      ],
+      "notes": "Assignment and setup block competing unassigned layouts before writing. Reconcile skips affected moves when an owner changes or a competing layout appears before or after preview."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "status",
+      "scenario": "deferred-refresh-scope",
+      "testPath": "src/ui/auditSession.test.ts",
+      "stateIds": [
+        "G6",
+        "G9"
+      ],
+      "notes": "After a repair, a deferred unfiltered refresh retains its mode only when both roots and exclusion settings are unchanged."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "group-adoption",
+      "scenario": "confirmed-note-layout",
+      "testPath": "src/obsidian/GroupAdoptionController.test.ts",
+      "stateIds": [
+        "V9",
+        "V10",
+        "V11"
+      ],
+      "notes": "Checks layout overrides, inheritance warnings, retry after a pre-rename refusal and manual inspection after an uncertain rename."
+    },
+    {
+      "kind": "unit-test",
+      "domain": "open-recovery",
+      "scenario": "shared-scan-reservation",
+      "testPath": "src/obsidian/ExternalScanCoordinator.test.ts",
+      "stateIds": [
+        "G6"
+      ],
+      "notes": "Reject overlapping traversals and drain cancellation before reuse."
     }
   ],
   "plannedCoverage": []
